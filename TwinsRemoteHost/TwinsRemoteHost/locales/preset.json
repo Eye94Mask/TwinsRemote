@@ -117,5 +117,7 @@
   "screen": "",
   "selectScreen": "",
   "changeStream": "",
-  "controllerCaution": ""
+  "controllerCaution": "",
+  "invalidSessionInfo": "",
+  "invalidHostJoinSecret": ""
 }

@@ -117,5 +117,7 @@
   "screen": "Screen",
   "selectScreen": "Select the screen to share",
   "changeStream": "Change stream",
-  "controllerCaution": "You need to install ViGEm"
+  "controllerCaution": "You need to install ViGEm",
+  "invalidSessionInfo": "Session Info is invalid",
+  "invalidHostJoinSecret": "Host Token is invalid"
 }

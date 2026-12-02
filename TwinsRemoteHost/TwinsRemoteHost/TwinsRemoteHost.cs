@@ -40,7 +40,10 @@ namespace TwinsRemoteHost
         private string pId = string.Empty;
         private Status status = Status.Stop;
 
-        private string installedList;
+        private readonly string installedList;
+
+        private readonly UInt16 hostJoinSecretLen = 64;
+        private record SessionInfo(string SessionId, string HostJoinSecret);
 
         public Host()
         {
@@ -351,7 +354,7 @@ namespace TwinsRemoteHost
         private void SetRunningState(bool running)
         {
             modeComboBox.Enabled = !running;
-            sessionIdTextBox.Enabled = !running;
+            sessionInfoTextBox.Enabled = !running;
             connectButton.Enabled = !running;
 
             audioOnButton.Enabled = running;
@@ -464,26 +467,6 @@ namespace TwinsRemoteHost
             {
                 AppendLog(this.locale.SendCommandFailed + ex.Message);
             }
-        }
-
-        private async Task<string> IssueHostTokenAsync(string sessionId)
-        {
-            using var http = new HttpClient();
-
-            string url = this.signalBaseUrl.TrimEnd('/') + "/issue-host-token";
-
-            var resp = await http.PostAsJsonAsync(url, new IssueHostTokenRequest
-            {
-                SessionId = sessionId
-            });
-
-            resp.EnsureSuccessStatusCode();
-
-            var body = await resp.Content.ReadFromJsonAsync<IssueHostTokenResponse>();
-            if (body == null || string.IsNullOrWhiteSpace(body.Token))
-                throw new Exception("host token response is empty");
-
-            return body.Token;
         }
 
         private string GetInstalledList()
@@ -620,6 +603,30 @@ namespace TwinsRemoteHost
             updateCustomMode.Enabled = true;
         }
 
+        private SessionInfo? ExtractSessionInfo(string sessionInfoStr)
+        {
+            string[] lines = sessionInfoStr.Split(["\r\n", "\n"], StringSplitOptions.None);
+
+            if (lines.Length < 2)
+            {
+                AppendLog(this.locale.InvalidSessionInfo);
+                return null;
+            }
+
+            string sessionId = lines[0].Trim().Replace("Session ID: ", "");
+            string hostJoinSecret = lines[1].Trim().Replace("Host Join Secret: ", "");
+
+            if (hostJoinSecret.Length < hostJoinSecretLen)
+            {
+                AppendLog(this.locale.InvalidHostJsonSecret);
+                return null;
+            }
+
+            SessionInfo sessionInfo = new(sessionId, hostJoinSecret);
+
+            return sessionInfo;
+        }
+
         private async void connectButton_Click(object sender, EventArgs e)
         {
             if (_hostProcess != null && !_hostProcess.HasExited)
@@ -632,7 +639,7 @@ namespace TwinsRemoteHost
             string mode = modeKey == string.Empty ? "Balanced" : modeKey;
             AppendLog(mode);
 
-            string sessionId = sessionIdTextBox.Text.Trim();
+            string sessionId = sessionInfoTextBox.Text.Trim();
 
             if (string.IsNullOrWhiteSpace(sessionId))
             {
@@ -704,11 +711,18 @@ namespace TwinsRemoteHost
                 return;
             }
 
+            SessionInfo? sessionInfo = ExtractSessionInfo(sessionInfoTextBox.Text);
+
+            if (sessionInfo == null)
+            {
+                return;
+            }
+
             var psi = new ProcessStartInfo
             {
                 FileName = hostExePath,
                 WorkingDirectory = exeDir,
-                Arguments = $"--mode \"{mode}\" --session \"{sessionId}\" --screen \"{screen}\"",
+                Arguments = $"--mode \"{mode}\" --session \"{sessionInfo.SessionId}\" --screen \"{screen}\"",
                 UseShellExecute = false,
                 RedirectStandardInput = true,
                 RedirectStandardOutput = true,
@@ -719,10 +733,10 @@ namespace TwinsRemoteHost
                 StandardErrorEncoding = Encoding.UTF8
             };
 
-            string hostToken = await IssueHostTokenAsync(sessionId);
-
             psi.Environment["SIGNAL_BASE_URL"] = this.signalBaseUrl;
-            psi.Environment["WEBRTC_CONFIG_TOKEN"] = hostToken;
+            psi.Environment["TWINSREMOTE_HOST_JOIN_SECRET"] = sessionInfo.HostJoinSecret;
+
+            psi.Environment.Remove("WEBRTC_CONFIG_TOKEN");
 
             _hostProcess = new Process
             {
@@ -1341,6 +1355,12 @@ namespace TwinsRemoteHost
 
         [JsonProperty("changeStream")]
         public required string ChangeStream { get; set; }
+
+        [JsonProperty("invalidSessionInfo")]
+        public required string InvalidSessionInfo { get; set; }
+
+        [JsonProperty("invalidHostJoinSecret")]
+        public required string InvalidHostJsonSecret { get; set; }
     }
 
     public class IssueHostTokenRequest
