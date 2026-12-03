@@ -722,7 +722,7 @@ namespace TwinsRemoteHost
             {
                 FileName = hostExePath,
                 WorkingDirectory = exeDir,
-                Arguments = $"--mode \"{mode}\" --session \"{sessionInfo.SessionId}\" --screen \"{screen}\"",
+                Arguments = $"--mode \"{mode}\" --session \"{sessionInfo.SessionId}\" --allowed \"{allowed}\" --screen \"{screen}\"",
                 UseShellExecute = false,
                 RedirectStandardInput = true,
                 RedirectStandardOutput = true,

@@ -114,6 +114,8 @@
   "newPatchUpdate": "bug fixes has been released",
   "saveLog": "Save Log",
   "logHasBeenSaved": "The log has been saved",
+  "allowedListLabel": "Select the input options to allow for the client",
+  "controllerAllowed": "Controller",
   "screen": "Screen",
   "selectScreen": "Select the screen to share",
   "changeStream": "Change stream",

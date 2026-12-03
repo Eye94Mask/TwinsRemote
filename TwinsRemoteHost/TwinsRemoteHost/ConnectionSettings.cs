@@ -91,6 +91,8 @@ namespace TwinsRemoteHost
 
         private void ApplyLanguage()
         {
+            allowedListLabel.Text = this.locale.AllowedListLabel;
+            controllerAllowedCheckBox.Text = this.locale.ControllerAllowed;
             selectScreenLabel.Text = this.locale.SelectScreen;
 
             if (!this.isViGEmInstalled)

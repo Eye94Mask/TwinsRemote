@@ -114,6 +114,8 @@
   "newPatchUpdate": "",
   "saveLog": "",
   "logHasBeenSaved": "",
+  "allowedListLabel": "",
+  "controllerAllowed": "",
   "screen": "",
   "selectScreen": "",
   "changeStream": "",

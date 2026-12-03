@@ -36,6 +36,8 @@
             controllerCautionLabel = new Label();
             fader1 = new NAudio.Gui.Fader();
             viGEmLinkLabel = new LinkLabel();
+            controllerAllowedCheckBox = new CheckBox();
+            allowedListLabel = new Label();
             SuspendLayout();
             // 
             // okButton
@@ -67,7 +69,7 @@
             // screenOptionFlowLayoutPanel
             // 
             screenOptionFlowLayoutPanel.AutoScroll = true;
-            screenOptionFlowLayoutPanel.Location = new Point(12, 64);
+            screenOptionFlowLayoutPanel.Location = new Point(12, 568);
             screenOptionFlowLayoutPanel.Name = "screenOptionFlowLayoutPanel";
             screenOptionFlowLayoutPanel.Size = new Size(891, 724);
             screenOptionFlowLayoutPanel.TabIndex = 18;
@@ -77,7 +79,7 @@
             selectScreenLabel.AutoSize = true;
             selectScreenLabel.Font = new Font("メイリオ", 14F, FontStyle.Regular, GraphicsUnit.Point, 128);
             selectScreenLabel.ImageAlign = ContentAlignment.MiddleRight;
-            selectScreenLabel.Location = new Point(12, 19);
+            selectScreenLabel.Location = new Point(12, 523);
             selectScreenLabel.Name = "selectScreenLabel";
             selectScreenLabel.RightToLeft = RightToLeft.Yes;
             selectScreenLabel.Size = new Size(98, 42);
@@ -89,11 +91,11 @@
             // 
             controllerCautionLabel.AutoSize = true;
             controllerCautionLabel.Enabled = false;
-            controllerCautionLabel.Font = new Font("メイリオ", 14F);
+            controllerCautionLabel.Font = new Font("メイリオ", 8F);
             controllerCautionLabel.ForeColor = Color.DarkOrange;
-            controllerCautionLabel.Location = new Point(12, 1238);
+            controllerCautionLabel.Location = new Point(40, 140);
             controllerCautionLabel.Name = "controllerCautionLabel";
-            controllerCautionLabel.Size = new Size(98, 42);
+            controllerCautionLabel.Size = new Size(56, 24);
             controllerCautionLabel.TabIndex = 20;
             controllerCautionLabel.Text = "label1";
             controllerCautionLabel.Visible = false;
@@ -114,21 +116,46 @@
             // 
             viGEmLinkLabel.AutoSize = true;
             viGEmLinkLabel.Enabled = false;
-            viGEmLinkLabel.Font = new Font("メイリオ", 9F);
-            viGEmLinkLabel.Location = new Point(12, 1280);
+            viGEmLinkLabel.Font = new Font("Yu Gothic UI", 9F);
+            viGEmLinkLabel.Location = new Point(40, 164);
             viGEmLinkLabel.Name = "viGEmLinkLabel";
-            viGEmLinkLabel.Size = new Size(70, 27);
+            viGEmLinkLabel.Size = new Size(64, 25);
             viGEmLinkLabel.TabIndex = 22;
             viGEmLinkLabel.TabStop = true;
             viGEmLinkLabel.Text = "ViGEm";
             viGEmLinkLabel.Visible = false;
             viGEmLinkLabel.LinkClicked += viGEmLinkLabel_LinkClicked;
             // 
+            // controllerAllowedCheckBox
+            // 
+            controllerAllowedCheckBox.AutoSize = true;
+            controllerAllowedCheckBox.Checked = true;
+            controllerAllowedCheckBox.CheckState = CheckState.Checked;
+            controllerAllowedCheckBox.Font = new Font("メイリオ", 14F);
+            controllerAllowedCheckBox.Location = new Point(17, 100);
+            controllerAllowedCheckBox.Name = "controllerAllowedCheckBox";
+            controllerAllowedCheckBox.Size = new Size(189, 46);
+            controllerAllowedCheckBox.TabIndex = 23;
+            controllerAllowedCheckBox.Text = "checkBox1";
+            controllerAllowedCheckBox.UseVisualStyleBackColor = true;
+            // 
+            // allowedListLabel
+            // 
+            allowedListLabel.AutoSize = true;
+            allowedListLabel.Font = new Font("メイリオ", 14F);
+            allowedListLabel.Location = new Point(17, 20);
+            allowedListLabel.Name = "allowedListLabel";
+            allowedListLabel.Size = new Size(98, 42);
+            allowedListLabel.TabIndex = 24;
+            allowedListLabel.Text = "label1";
+            // 
             // ConnectionSettings
             // 
             AutoScaleDimensions = new SizeF(10F, 25F);
             AutoScaleMode = AutoScaleMode.Font;
             ClientSize = new Size(915, 1398);
+            Controls.Add(allowedListLabel);
+            Controls.Add(controllerAllowedCheckBox);
             Controls.Add(viGEmLinkLabel);
             Controls.Add(fader1);
             Controls.Add(controllerCautionLabel);
@@ -154,5 +181,7 @@
         private Label controllerCautionLabel;
         private NAudio.Gui.Fader fader1;
         private LinkLabel viGEmLinkLabel;
+        private CheckBox controllerAllowedCheckBox;
+        private Label allowedListLabel;
     }
 }
