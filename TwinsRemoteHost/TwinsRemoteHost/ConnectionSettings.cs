@@ -85,6 +85,8 @@ namespace TwinsRemoteHost
             this.isViGEmInstalled = this.installedList.Contains(vigemName);
             MakeSelectionOfMonitors();
 
+            controllerAllowedCheckBox.Checked = true;
+
             this.allowed = "";
             this.isReady = false;
         }
