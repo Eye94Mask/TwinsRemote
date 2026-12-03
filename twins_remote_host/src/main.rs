@@ -1,4 +1,3 @@
-mod dxgi_capture;
 mod webrtc_sender;
 mod audio_encoder;
 mod controller;
@@ -6,41 +5,67 @@ mod consts;
 mod env;
 
 use anyhow::{anyhow, Result};
+use std::collections::HashSet;
 use std::io::{Read, Write, BufRead, BufReader};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc, Mutex
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::str::FromStr;
+use std::path::PathBuf;
 
-use serde::Deserialize;
 use serde_json::json;
 
 use clap::Parser;
 use bytes::Bytes;
 use rustls::crypto::ring::default_provider;
 use tokio::sync::{broadcast, mpsc};
-use tokio::time::{Duration, Instant, sleep};
+use tokio::time::sleep;
 
-use webrtc::data_channel::data_channel_message::DataChannelMessage;
-use webrtc::data_channel::data_channel_state::RTCDataChannelState;
-use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
-use webrtc::media::Sample;
+use rtc::media::Sample;
+use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelState};
 
 use crate::audio_encoder::AudioEncoder;
-use crate::consts::{VIDEO_FRAME_DURATION, CAP_THRESHOLD, AUTO_ADJUST_MODE};
-use crate::controller::{Controller, GamepadState, PsRumbleState, XboxRumbleState, VirtualPadType, ControllerKind};
+use crate::consts::{
+    VIDEO_QUEUE_CAPACITY, VIDEO_FRAME_DURATION,
+    HOST_JOIN_SECRET_STR,
+    SESSION_ID_LEN, HOST_JOIN_SECRET_LEN,
+    FROM_HOST, CONFIG_TYPE,
+    FORCE_KEYFRAME_TYPE,
+    AUDIO_BUFFER,
+    CAP_THRESHOLD,
+    INPUT_DATACHANNEL_LABEL, CONTROLLER_DATACHANNEL_LABEL,
+    DC_PING_TYPE, DC_PONG_TYPE,
+    MAX_SUPPORTED_DATA_CHANNELS, MAX_DATA_CHANNEL_MESSAGE_BYTES, MAX_ENCODED_VIDEO_PACKET_BYTES,
+    NVENC_CONFIG_QUEUE_CAPACITY, NVENC_COMMAND_QUEUE_CAPACITY, AUDIO_COMMAND_QUEUE_CAPACITY,
+    MICROPHONE_QUEUE_CAPACITY, AUTO_ADJUST_HIGHER_MIN_INTERVAL_MS, AUTO_ADJUST_LOWER_MIN_INTERVAL_MS, FORCE_KEYFRAME_MIN_INTERVAL_MS,
+    CONTROLLER_DATA_LEN1, CONTROLLER_DATA_LEN2, CONTROLLER_SEQ,
+    RUMBLE_DURATION_MS, RUMBLE_TYPE,
+    CONTROLLER_ALLOWED,
+    AUTO_ADJUST_MODE, AUTO_ADJUST_HIGHER_QUALITY, AUTO_ADJUST_LOWER_QUALITY,
+    CHANGE_STREAM_COMMAND, SET_PRESET_COMMAND,
+    AUDIO_PID_COMMAND, AUDIO_STOP_COMMAND, AUDIO_SYSTEM_COMMAND,
+    QUIT_COMMAND, COMMAND_HELPER
+};
 use crate::env::IceConfig;
-use crate::webrtc_sender::{WebRtcSender, StreamPolicy};
+use crate::controller::{
+    Controller, GamepadState,
+    PsRumbleState, XboxRumbleState,
+    VirtualPadType, ControllerKind
+};
+use crate::webrtc_sender::{
+    WebRtcPeerState,
+    AllowedInput, StreamPolicy, WebRtcSender
+};
 
 // Diagnostic metadata for one encoded video packet.
 struct QueuedVideoPacket {
     data: Vec<u8>,
     // Time immediately before blocking_send. The measured age at recv includes
     // both producer backpressure and time spent in the channel queue.
-    created_at: Instant,
+    created_at: Instant
 }
 
 #[derive(Default)]
@@ -56,7 +81,7 @@ struct VideoPipelineMetrics {
     write_attempts: AtomicU64,
     write_sample_us_total: AtomicU64,
     write_sample_us_max: AtomicU64,
-    write_errors: AtomicU64,
+    write_errors: AtomicU64
 }
 
 fn record_duration_us(total: &AtomicU64, max: &AtomicU64, elapsed: Duration) {
@@ -73,6 +98,9 @@ struct Args {
 
     #[arg(long)]
     session: String,
+
+    #[arg(long)]
+    allowed: String,
 
     #[arg(long)]
     screen: String
@@ -105,6 +133,16 @@ impl FromStr for ModeChanger {
             .trim()
             .split_once(' ')
             .ok_or(ParseModeChangerError{})?;
+        let screen = screen.trim();
+        let mode = mode.trim();
+
+        if screen.is_empty()
+            || mode.is_empty()
+            || screen.chars().any(char::is_control)
+            || mode.chars().any(char::is_control)
+        {
+            return Err(ParseModeChangerError{});
+        }
 
         Ok(Self {
             screen: screen.to_string(),
@@ -126,14 +164,21 @@ impl FromStr for CfgSend {
     type Err = ParseCfgSendError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (str_bitrate, str_fps) = s
-            .trim()
-            .split_once(' ')
-            .ok_or(ParseCfgSendError{})?;
+        let mut parts = s.split_whitespace();
+        let bitrate = parts
+            .next()
+            .ok_or(ParseCfgSendError{})?
+            .parse::<u32>()
+            .map_err(|_| ParseCfgSendError{})?;
+        let fps = parts
+            .next()
+            .ok_or(ParseCfgSendError{})?
+            .parse::<u32>()
+            .map_err(|_| ParseCfgSendError{})?;
 
-
-        let bitrate: u32 = str_bitrate.parse().unwrap();
-        let fps: u32 = str_fps.parse().unwrap();
+        if parts.next().is_none() || bitrate == 0 || !(1..=240).contains(&fps) {
+            return Err(ParseCfgSendError{});
+        }
 
         Ok(Self {
             bps: bitrate,
@@ -162,7 +207,19 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     
     let preset = args.mode;
+
     let session_id = args.session;
+    validate_session_id(&session_id)?;
+
+    // The one-time secret is supplied through the environment rather thsn a CLI
+    // argument, so it is not exposed in ordinary process command-line listings
+    let host_join_secret = std::env::var(HOST_JOIN_SECRET_STR)
+        .map_err(|_| anyhow!("{} is not set", HOST_JOIN_SECRET_STR))?;
+    if host_join_secret.len() != HOST_JOIN_SECRET_LEN || !host_join_secret.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(anyhow!("{} has an invalid format", HOST_JOIN_SECRET_STR));
+    }
+
+    let allowed_input = args.allowed;
     let screen = args.screen;
 
     let preset_for_nvenc_thread = preset.clone();
@@ -170,31 +227,53 @@ async fn main() -> Result<()> {
     println!("[STATE] HOST_STARTING");
     println!("[INFO] Starting Remote Play Host");
     println!("[INFO] mode={}", preset);
-    println!("[INFO] session={}", session_id);
     println!("[INFO] screen={}", screen);
+
+    let allowed = AllowedInput::new(&allowed_input);
 
     // -------------------------------
     // Auto Adjust
     // -------------------------------
     let auto_adjust = Arc::new(Mutex::new(&preset_for_nvenc_thread == AUTO_ADJUST_MODE));
 
-    let (audio_cmd_tx, audio_cmd_rx) = std::sync::mpsc::channel::<AudioCommand>();
+    let (audio_cmd_tx, audio_cmd_rx) = std::sync::mpsc::sync_channel::<AudioCommand>(AUDIO_COMMAND_QUEUE_CAPACITY);
     let (quit_tx, quit_rx) = std::sync::mpsc::channel::<()>();
-    let (nvenc_cmd_tx, nvenc_cmd_rx) = std::sync::mpsc::channel::<NvencCommand>();
+    let (nvenc_cmd_tx, nvenc_cmd_rx) = std::sync::mpsc::sync_channel::<NvencCommand>(NVENC_COMMAND_QUEUE_CAPACITY);
     spawn_stdin_router(audio_cmd_tx.clone(), nvenc_cmd_tx.clone(), quit_tx, Arc::clone(&auto_adjust));
 
+    // Consume the one-time join secret first. The resulting session-bound Host Token
+    // authenticates both /webrtc-config and all subsequent signaling requests.
+    println!("[INFO] joining signaling session");
+    let host_token = WebRtcSender::join_session(&session_id, &host_join_secret).await?;
+    println!("[INFO] signaling session joined");
+    drop(host_join_secret);
+
     println!("[INFO] fetching IceConfig from server");
-    let ice = IceConfig::fetch_from_server(&session_id).await?;
+    let ice = IceConfig::fetch_from_server(&session_id, &host_token).await?;
     println!("[INFO] IceConfig fetched");
 
-    let webrtc = WebRtcSender::new(ice.clone(), &session_id).await?;
+    // The main task receives them here and polls each channel's event stream separately
+    let (data_channel_tx, mut data_channel_rx) = mpsc::channel::<Arc<dyn DataChannel>>(MAX_SUPPORTED_DATA_CHANNELS);
+    let ice_connected = Arc::new(AtomicBool::new(false));
+    let peer_state = Arc::new(Mutex::new(WebRtcPeerState::default()));
+
+    let webrtc = WebRtcSender::new(
+        ice.clone(),
+        &session_id,
+        &host_token,
+        data_channel_tx,
+        ice_connected.clone(),
+        peer_state.clone()
+    )
+    .await?;
     let webrtc_clone = webrtc.clone();
+
     // -------------------------------
     // Controller / Rumble
     // -------------------------------
     let (xbox_rumble_rx_tx, xbox_rumble_rx_std) = std::sync::mpsc::channel::<XboxRumbleState>();
     let (ps_rumble_rx_tx, ps_rumble_rx_std) = std::sync::mpsc::channel::<PsRumbleState>();
-
+    
     let result_xbox_controller_raw = Controller::new(
         VirtualPadType::Xbox360,
         Some(xbox_rumble_rx_tx),
@@ -232,37 +311,44 @@ async fn main() -> Result<()> {
     let xbox_controller = Arc::new(Mutex::new(xbox_controller_raw));
     let ps_controller = Arc::new(Mutex::new(ps_controller_raw));
 
-    // broadcast で DataChannel 再接続時にも subscribe しなおす
+    // If you set it to `broadcast`, you can resubscribe when the DataChannel reconnects
     let (xbox_rumble_tx, _) = broadcast::channel::<XboxRumbleState>(32);
     let (ps_rumble_tx, _) = broadcast::channel::<PsRumbleState>(32);
     let xbox_rumble_tx_bridge = xbox_rumble_tx.clone();
     let ps_rumble_tx_bridge = ps_rumble_tx.clone();
 
+    // Drain each ViGEm notification stream independently
+    // A blocking recv on the Xbox channel must not prevent the DS4 channel from being serviced
     std::thread::spawn(move || {
         while let Ok(rumble) = xbox_rumble_rx_std.recv() {
             let _ = xbox_rumble_tx_bridge.send(rumble);
         }
+    });
 
+    std::thread::spawn(move || {
         while let Ok(rumble) = ps_rumble_rx_std.recv() {
             let _ = ps_rumble_tx_bridge.send(rumble);
         }
     });
 
+    let nvenc_exe = companion_exe_path("NvEnc.exe")?;
     println!("[INFO] launching NvEnc.exe preset={}", preset_for_nvenc_thread);
-    let mut child = Command::new("NvEnc.exe")
+    let mut child = Command::new(&nvenc_exe)
         .arg(&preset_for_nvenc_thread)
         .arg(&screen)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("failed to start nvenc");
+        .map_err(|e| anyhow!("failed to start NvEnc.exe at {:?}: {:?}", nvenc_exe, e))?;
+
+    println!("[INFO] NvEnc started");
 
     let mut nvenc_stdin = child.stdin.take().expect("failed to take nvenc stdin");
     let nvenc_stdout = child.stdout.take().expect("failed to take nvenc stdout");
     let nvenc_errout = child.stderr.take().expect("failed to take nvenc stderr");
 
-    let (nvenc_err_tx, nvenc_err_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (nvenc_err_tx, nvenc_err_rx) = tokio::sync::mpsc::channel::<String>(NVENC_CONFIG_QUEUE_CAPACITY);
     let nvenc_err_rx = Arc::new(tokio::sync::Mutex::new(nvenc_err_rx));
 
     let last_nvenc_packet_at = Arc::new(AtomicU64::new(now_millis()));
@@ -272,7 +358,7 @@ async fn main() -> Result<()> {
     // Keep Sample.duration aligned with the encoder's currently reported FPS.
     // VIDEO_FRAME_DURATION is only the startup fallback until NvEnc.exe reports its mode.
     let video_frame_duration_us = Arc::new(AtomicU64::new(
-        VIDEO_FRAME_DURATION.as_micros().min(u64::MAX as u128) as u64,
+        VIDEO_FRAME_DURATION.as_micros().min(u64::MAX as u128) as u64
     ));
 
     // -------------------------------
@@ -282,11 +368,9 @@ async fn main() -> Result<()> {
         while let Ok(cmd) = nvenc_cmd_rx.recv() {
             let line = match cmd {
                 NvencCommand::ForceIdr => "force_idr\n".to_string(),
-
-                NvencCommand::RestorePreset => format!("set_preset {}\n", preset_for_nvenc_thread),
-
-                NvencCommand::AutoAdjustHigher => "auto_adjust_higher_quality\n".to_string(),
-                NvencCommand::AutoAdjustLower => "auto_adjust_lower_quality\n".to_string(),
+                NvencCommand::ChangeStream(new_screen, new_mode) => format!("{}{} {}\n", CHANGE_STREAM_COMMAND, new_screen, new_mode),
+                NvencCommand::AutoAdjustHigher => AUTO_ADJUST_HIGHER_QUALITY.to_owned() + &"\n".to_string(),
+                NvencCommand::AutoAdjustLower => AUTO_ADJUST_LOWER_QUALITY.to_owned() + &"\n".to_string(),
 
                 NvencCommand::ApplyStreamPolicy(policy) => {
                     match policy.cap {
@@ -313,11 +397,11 @@ async fn main() -> Result<()> {
                             cap.disable_badapt as u32
                         ),
                         None => {
-                            format!("set_preset {}\n", preset)
+                            format!("{}{}\n", SET_PRESET_COMMAND, preset)
                         }
                     }
                 },
-                NvencCommand::ChangeStream(new_screen, new_mode ) => format!("change_stream {} {}\n", new_screen, new_mode)
+                NvencCommand::RestorePreset => format!("{}{}\n", SET_PRESET_COMMAND, preset_for_nvenc_thread)
             };
 
             if let Err(e) = nvenc_stdin.write_all(line.as_bytes()) {
@@ -353,15 +437,27 @@ async fn main() -> Result<()> {
                                 "[VIDEO TIMING] encoder_fps={} sample_duration_us={} (previous={}us)",
                                 fps,
                                 duration_us,
-                                previous_us,
+                                previous_us
                             );
                         }
                     }
 
-                    println!("{}", line);
-                    if nvenc_err_tx.send(line).is_err() {
-                        eprintln!("[HOST] NvEnc error output receiver closed");
-                        break;
+                    // Only bridge the one log record consumed by the config sender
+                    // All other diagnostic output remains in the host log and is not queued
+                    if line.starts_with("[DC_SEND] CFG CHANGED ") {
+                        println!("{}", line);
+                        match nvenc_err_tx.try_send(line) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                eprintln!("[HOST] config notification queue full; dropping update");
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                eprintln!("[HOST] NvEnc config receiver closed");
+                                break;
+                            }
+                        }
+                    } else {
+                        println!("{}", line);
                     }
                 }
                 Err(e) => {
@@ -377,9 +473,9 @@ async fn main() -> Result<()> {
     // -------------------------------
     // AUDIO THREAD
     // -------------------------------
-    let audio_track = webrtc.audio_track.clone();
+    let audio_sender = webrtc.clone();
 
-    let (tx_audio, mut rx_audio) = tokio::sync::mpsc::channel::<Sample>(3);
+    let (tx_audio, mut rx_audio) = tokio::sync::mpsc::channel::<Sample>(AUDIO_BUFFER);
     let tx_audio_clone = tx_audio.clone();
 
     std::thread::spawn(move || {
@@ -434,10 +530,12 @@ async fn main() -> Result<()> {
                 Ok(pcm) => {
                     let opus = audio_encoder.encode(&pcm);
 
+                    let timestamp = Instant::now();
                     let sample = Sample {
                         data: Bytes::from(opus),
+                        timestamp,
                         duration: Duration::from_millis(20),
-                        ..Default::default()
+                        ..Sample::new(timestamp)
                     };
 
                     if tx_audio_clone.blocking_send(sample).is_err() {
@@ -459,11 +557,15 @@ async fn main() -> Result<()> {
         }
     });
 
-    let audio_track_clone = audio_track.clone();
+    let ice_connected_for_audio = ice_connected.clone();
     tokio::spawn(async move {
+        while !ice_connected_for_audio.load(Ordering::Acquire) {
+            sleep(Duration::from_millis(10)).await;
+        }
+
         while let Some(sample) = rx_audio.recv().await {
-            if audio_track_clone.write_sample(&sample).await.is_err() {
-                // drop frame
+            if audio_sender.write_audio_sample(&sample).await.is_err() {
+                // Drop the frame and continue; the connection may be recovering.
             }
         }
     });
@@ -471,412 +573,103 @@ async fn main() -> Result<()> {
     // -------------------------------
     // DataChannel
     // -------------------------------
-    let xbox_controller_clone = xbox_controller.clone();
-    let ps_controller_clone = ps_controller.clone();
-    let nvenc_cmd_tx_clone = nvenc_cmd_tx.clone();
-    let auto_adjust_clone = auto_adjust.clone();
+    let current_controller = Arc::new(Mutex::new(VirtualPadType::Xbox360));
+    let last_gamepad_seq = Arc::new(AtomicU32::new(0));
+    let last_force_keyframe_at = Arc::new(AtomicU64::new(0));
+    let last_auto_adjust_higher_at = Arc::new(AtomicU64::new(0));
+    let last_auto_adjust_lower_at = Arc::new(AtomicU64::new(0));
+    let active_data_channel_labels = Arc::new(Mutex::new(HashSet::<String>::new()));
+
+    let peer_state_for_dc = peer_state.clone();
+    let current_controller_for_dc = current_controller.clone();
+    let last_gamepad_seq_for_dc = last_gamepad_seq.clone();
+    let last_force_keyframe_at_for_dc = last_force_keyframe_at.clone();
+    let last_auto_adjust_higher_at_for_dc = last_auto_adjust_higher_at.clone();
+    let last_auto_adjust_lower_at_for_dc = last_auto_adjust_lower_at.clone();
+    let active_data_channel_labels_for_dc = active_data_channel_labels.clone();
+    let xbox_controller_for_dc = xbox_controller.clone();
+    let ps_controller_for_dc = ps_controller.clone();
+    let auto_adjust_for_dc = auto_adjust.clone();
+    let nvenc_cmd_tx_for_dc = nvenc_cmd_tx.clone();
     let xbox_rumble_tx_for_dc = xbox_rumble_tx.clone();
     let ps_rumble_tx_for_dc = ps_rumble_tx.clone();
+    let nvenc_err_rx_for_dc = nvenc_err_rx.clone();
+    let allowed_input_for_dc = allowed_input.clone();
 
-    let last_force_keyframe_at = Arc::new(AtomicU64::new(0));
-    let last_force_keyframe_at_clone = last_force_keyframe_at.clone();
+    tokio::spawn(async move {
+        while let Some(dc) = data_channel_rx.recv().await {
+            let peer_state = peer_state_for_dc.clone();
+            let current_controller = current_controller_for_dc.clone();
+            let last_gamepad_seq = last_gamepad_seq_for_dc.clone();
+            let last_force_keyframe_at = last_force_keyframe_at_for_dc.clone();
+            let last_auto_adjust_higher_at = last_auto_adjust_higher_at_for_dc.clone();
+            let last_auto_adjust_lower_at = last_auto_adjust_lower_at_for_dc.clone();
+            let active_data_channel_labels = active_data_channel_labels_for_dc.clone();
+            let xbox_controller = xbox_controller_for_dc.clone();
+            let ps_controller = ps_controller_for_dc.clone();
+            let auto_adjust = auto_adjust_for_dc.clone();
+            let nvenc_cmd_tx = nvenc_cmd_tx_for_dc.clone();
+            let xbox_rumble_tx = xbox_rumble_tx_for_dc.clone();
+            let ps_rumble_tx = ps_rumble_tx_for_dc.clone();
+            let nvenc_err_rx = nvenc_err_rx_for_dc.clone();
+            let allowed_input = allowed_input_for_dc.clone();
 
-    let pc = webrtc.peer.clone();
-    let last_gamepad_seq = Arc::new(AtomicU32::new(0));
+            let label = match dc.label().await {
+                Ok(label) => label,
+                Err(e) => {
+                    eprintln!("[HOST] rejecting DataChannel with unreadable label: {:?}", e);
+                    let _ = dc.close().await;
+                    continue;
+                }
+            };
 
-    let mut current_controller = VirtualPadType::Xbox360;
+            if !is_supported_data_channel_label(&label) {
+                eprintln!("[HOST] rejecting unsupported DataChannel (label length={})", label.len());
+                let _ = dc.close().await;
+                continue;
+            }
 
-    let nvenc_err_rx = nvenc_err_rx.clone();
-    webrtc.peer.on_data_channel(Box::new(move |dc| {
-        println!("DataChannel accepted from client: {}", dc.label());
+            let accepted = match active_data_channel_labels.lock() {
+                Ok(mut active) => {
+                    active.len() < MAX_SUPPORTED_DATA_CHANNELS && active.insert(label.clone())
+                }
+                Err(_) => false
+            };
 
-        let xbox_controller_clone = xbox_controller_clone.clone();
-        let ps_controller_clone = ps_controller_clone.clone();
-        let auto_adjust_clone = auto_adjust_clone.clone();
-        let nvenc_cmd_tx_clone = nvenc_cmd_tx_clone.clone();
-        let last_force_keyframe_at_clone = last_force_keyframe_at_clone.clone();
-        let xbox_rumble_tx_for_dc = xbox_rumble_tx_for_dc.clone();
-        let ps_rumble_tx_for_dc = ps_rumble_tx_for_dc.clone();
-        let last_gamepad_seq_clone = last_gamepad_seq.clone();
+            if !accepted {
+                eprintln!("[HOST] rejecting duplicate or excess DataChannel: {}", label);
+                let _ = dc.close().await;
+                continue;
+            }
 
-        let pc_clone = pc.clone();
-        let dc_clone = dc.clone();
-        Box::pin({
-            let nvenc_err_rx_clone = nvenc_err_rx.clone();
-            async move {
-            let last_gamepad_seq = last_gamepad_seq_clone.clone();
-            let pc_clone_clone = pc_clone.clone();
-            let dc_clone_clone = dc_clone.clone();
-            let auto_adjust_clone_clone = auto_adjust_clone.clone();
-            dc.on_open(Box::new(move || {
-                let pc_clone_1 = pc_clone_clone.clone();
-                let dc_clone_1 = dc_clone_clone.clone();
-                let xbox_rumble_tx_for_open = xbox_rumble_tx_for_dc.clone();
-                let ps_rumble_tx_for_open = ps_rumble_tx_for_dc.clone();
-                let auto_adjust_clone = auto_adjust_clone_clone.clone();
-                let nvenc_err_rx = nvenc_err_rx_clone.clone();
-
-                println!("[HOST] DataChannel OPEN");
-
-                pc_clone.on_peer_connection_state_change(Box::new(move |_| {
-                    let pc_clone_clone_clone = pc_clone_1.clone();
-                    let dc_clone_clone_clone = dc_clone_1.clone();
-                    Box::pin(async move {
-                        let my_pc = pc_clone_clone_clone.clone();
-                        let my_dc = dc_clone_clone_clone.clone();
-                        log_pc_state("[HOST] pc.connection_state_change", &my_pc, &my_dc).await;
-                    })
-                }));
-
-                let pc_clone_2 = pc_clone_clone.clone();
-                let dc_clone_2 = dc_clone_clone.clone();
-                pc_clone.on_ice_connection_state_change(Box::new(move |_| {
-                    let pc_clone_clone_clone = pc_clone_2.clone();
-                    let dc_clone_clone_clone = dc_clone_2.clone();
-                    Box::pin(async move {
-                        let my_pc = pc_clone_clone_clone.clone();
-                        let my_dc = dc_clone_clone_clone.clone();
-                        log_pc_state("[HOST] pc.ice_connection_state_change", &my_pc, &my_dc).await;
-                    })
-                }));
-
-                let pc_clone_3 = pc_clone_clone.clone();
-                let dc_clone_3 = dc_clone_clone.clone();
-                pc_clone.on_signaling_state_change(Box::new(move |_| {
-                    let pc_clone_clone_clone = pc_clone_3.clone();
-                    let dc_clone_clone_clone = dc_clone_3.clone();
-                    Box::pin(async move {
-                        let my_pc = pc_clone_clone_clone.clone();
-                        let my_dc = dc_clone_clone_clone.clone();
-                        log_pc_state("[HOST] pc.on_signaling_state_change", &my_pc, &my_dc).await;
-                    })
-                }));
-
-                let pc_clone_4 = pc_clone_clone.clone();
-                let dc_clone_4 = dc_clone_clone.clone();
-                dc_clone.on_close(Box::new(move || {
-                    let pc_clone_clone_clone = pc_clone_4.clone();
-                    let dc_clone_clone_clone = dc_clone_4.clone();
-                    Box::pin(async move {
-                        let my_pc = pc_clone_clone_clone.clone();
-                        let my_dc = dc_clone_clone_clone.clone();
-                        log_pc_state("[HOST] pc.on_close", &my_pc, &my_dc).await;
-                    })
-                }));
-
-                let pc_clone_5 = pc_clone_clone.clone();
-                let dc_clone_5 = dc_clone_clone.clone();
-                dc_clone.on_error(Box::new(move |e| {
-                    let pc_clone_clone_clone = pc_clone_5.clone();
-                    let dc_clone_clone_clone = dc_clone_5.clone();
-                    Box::pin(async move {
-                        let my_pc = pc_clone_clone_clone.clone();
-                        let my_dc = dc_clone_clone_clone.clone();
-                        println!("[HOST] dc.error: {}", e);
-                        log_pc_state("[HOST] dc.error", &my_pc, &my_dc);
-                    })
-                }));
-
-                let dc_ping = dc_clone_clone.clone();
-                tokio::spawn(async move {
-                    loop {
-                        sleep(Duration::from_millis(10000)).await;
-
-                        if dc_ping.ready_state() != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open {
-                            break;
-                        }
-
-                        let ping = json!({
-                            "type": "dc_ping",
-                            "t": now_millis(),
-                            "from": "host"
-                        }).to_string();
-
-                        if let Err(e) = dc_ping.send_text(ping).await {
-                            eprintln!("[HOST] failed to send dc_ping: {:?}", e);
-                            break;
-                        }
-                    }
-                });
-
-                // -------------------------------
-                // Config send task
-                // -------------------------------
-                let dc_cfg = dc_clone_clone.clone();
-                tokio::spawn(async move {
-                    let nvenc_err_rx = nvenc_err_rx.clone();
-
-                    loop {
-                        if dc_cfg.label() != "input" { break; }
-                        if dc_cfg.ready_state() != RTCDataChannelState::Open { break; }
-
-                        let line: Option<String> = {
-                            let mut rx = nvenc_err_rx.lock().await;
-                            rx.recv().await
-                        };
-
-                        if let Some(line) = line {
-                            if let Some(rest) = line.strip_prefix("[DC_SEND] CFG CHANGED ") {
-                                match rest.trim().parse::<CfgSend>() {
-                                    Ok(cfg) => {
-                                        let cfg_info = json!({
-                                            "type": "config",
-                                            "fps": cfg.fps,
-                                            "bps": cfg.bps,
-                                            "from": "host"
-                                        })
-                                        .to_string();
-
-                                        if let Err(e) = dc_cfg.send_text(cfg_info).await {
-                                            eprintln!("[HOST_TEST] failed to send dc_cfg: {:?}", e);
-                                            break;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        eprintln!("[HOST] invalid config: {:?} ({})", e, line);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-                
-                // -------------------------------
-                // Rumble sender task
-                // -------------------------------
-                let dc_rumble = dc_clone_clone.clone();
-                let mut xbox_rumble_rx = xbox_rumble_tx_for_open.subscribe();
-                let mut ps_rumble_rx = ps_rumble_tx_for_open.subscribe();
-
-                tokio::spawn(async move {
-                    loop {
-                        if dc_rumble.label() != "controller" { break; }
-
-                        if current_controller == VirtualPadType::Xbox360 {
-                            let rumble = match xbox_rumble_rx.recv().await {
-                                Ok(v) => v,
-                                Err(broadcast::error::RecvError::Lagged(n)) => {
-                                    eprintln!("[HOST] rumble broadcast lagged: {}", n);
-                                    continue;
-                                }
-                                Err(broadcast::error::RecvError::Closed) => break,
-                            };
-
-                            if dc_rumble.ready_state() != RTCDataChannelState::Open {
-                                eprintln!("[HOST] dc_rumble is not ready");
-                                break;
-                            }
-
-                            let large = if rumble.large > 0 {
-                                rumble.large
-                            } else {
-                                0
-                            };
-
-                            let small = if rumble.small > 0 {
-                                rumble.small.max(120)
-                            } else {
-                                0
-                            };
-
-                            let msg = json!({
-                                "type": "rumble",
-                                "large": large,
-                                "small": small,
-                                "duration_ms": 120
-                            }).to_string();
-
-                            if let Err(e) = dc_rumble.send_text(msg).await {
-                                eprintln!("[HOST] failed to send rumble: {:?}", e);
-                                break;
-                            }
-                        } else if current_controller == VirtualPadType::DualShock4 || current_controller == VirtualPadType::DualSenseCompat {
-                            let rumble = match ps_rumble_rx.recv().await {
-                                Ok(v) => v,
-                                Err(broadcast::error::RecvError::Lagged(n)) => {
-                                    eprintln!("[HOST] rumble broadcast lagged: {}", n);
-                                    continue;
-                                }
-                                Err(broadcast::error::RecvError::Closed) => break,
-                            };
-
-                            if dc_rumble.ready_state() != RTCDataChannelState::Open {
-                                eprintln!("[HOST] dc_rumble is not ready");
-                                break;
-                            }
-
-                            let large = if rumble.large > 0 {
-                                rumble.large
-                            } else {
-                                0
-                            };
-
-                            let small = if rumble.small > 0 {
-                                rumble.small.max(120)
-                            } else {
-                                0
-                            };
-
-                            let msg = json!({
-                                "type": "rumble",
-                                "large": large,
-                                "small": small,
-                                "duration_ms": 120
-                            }).to_string();
-
-                            if let Err(e) = dc_rumble.send_text(msg).await {
-                                eprintln!("[HOST] failed to send rumble: {:?}", e);
-                                break;
-                            }
-                        }
-                    }
-                });
-
-                Box::pin(async {})
-            }));
-
-            let dc_for_message = dc.clone();
-            dc.on_message(Box::new(move |msg: DataChannelMessage| {
-                let xbox_controller = xbox_controller_clone.clone();
-                let ps_controller = ps_controller_clone.clone();
-                let auto_adjust = auto_adjust_clone.clone();
-                let nvenc_cmd_tx = nvenc_cmd_tx_clone.clone();
-                let last_force_keyframe_at = last_force_keyframe_at_clone.clone();
-                let dc = dc_for_message.clone();
-                let last_gamepad_seq_clone = last_gamepad_seq.clone();
-
-                Box::pin(async move {
-                    let data = &msg.data;
-                    let auto_adjust_clone = auto_adjust.clone();
-
-                    if data.len() == 13 || data.len() == 17 {
-                        let buttons = u16::from_le_bytes([data[0], data[1]]);
-                        let lt = data[2];
-                        let rt = data[3];
-                        let lx = i16::from_le_bytes([data[4], data[5]]);
-                        let ly = i16::from_le_bytes([data[6], data[7]]);
-                        let rx = i16::from_le_bytes([data[8], data[9]]);
-                        let ry = i16::from_le_bytes([data[10], data[11]]);
-
-                        let seq = if data.len() >= 16 {
-                            Some(u32::from_le_bytes([data[12], data[13], data[14], data[15]]))
-                        } else {
-                            None
-                        };
-
-                        if data.len() >= 17 && data[16] == 1 { current_controller = VirtualPadType::Xbox360; }
-                        else { current_controller = VirtualPadType::DualShock4; }
-
-                        let report = GamepadState {
-                            buttons,
-                            lt,
-                            rt,
-                            lx,
-                            ly,
-                            rx,
-                            ry
-                        };
-
-                        if current_controller == VirtualPadType::Xbox360 {
-                            if let Ok(mut ctrl) = xbox_controller.lock() {
-                                let result = ctrl.update(report);
-                            }
-                        } else if current_controller == VirtualPadType::DualShock4 || current_controller == VirtualPadType::DualSenseCompat {
-                            if let Ok(mut ctrl) = ps_controller.lock() {
-                                let result = ctrl.update(report);
-                            }
-                        }
-
-                        if let Some(seq) = seq {
-                            let prev = last_gamepad_seq_clone.swap(seq, Ordering::Relaxed);
-
-                            if prev != 0 {
-                                let expected = prev.wrapping_add(1);
-                                if seq != expected {
-                                    println!(
-                                        "[HOST GAMEPAD GAP] prev={} current={} lost_or_reordered={}",
-                                        prev,
-                                        seq,
-                                        seq.wrapping_sub(expected)
-                                    );
-                                }
-                            }
-                        }
-
-                        return;
-                    }
-
-                    if let Ok(text) = std::str::from_utf8(data) {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
-                            if v.get("type").and_then(|x| x.as_str()) == Some("dc_ping") {
-                                let t = v.get("t").and_then(|x| x.as_u64()).unwrap_or(0);
-
-                                let pong = json!({
-                                    "type": "dc_pong",
-                                    "t": t,
-                                    "receivedAt": now_millis(),
-                                    "from": "host"
-                                })
-                                .to_string();
-
-                                if let Err(e) = dc.send_text(pong).await {
-                                    eprintln!("[HOST] failed to send dc_pong: {:?}", e);
-                                }
-
-                                return;
-                            }
-
-                            if v.get("type").and_then(|x| x.as_str()) == Some("dc_pong") {
-                                return;
-                            }
-
-                            if v.get("type").and_then(|x| x.as_str()) == Some("auto_adjust_higher_quality") {
-                                if let Ok(mut adjust_cfg) = auto_adjust_clone.lock() {
-                                    if *adjust_cfg {
-                                        eprintln!("[HOST] auto_adjust_higher_quality received");
-                                        let _ = nvenc_cmd_tx.send(NvencCommand::AutoAdjustHigher);
-                                        println!("[HOST] auto_adjust_higher_quality");
-                                    }
-                                }
-                                return;
-                            }
-
-                            if v.get("type").and_then(|x| x.as_str()) == Some("auto_adjust_lower_quality") {
-                                if let Ok(mut adjust_cfg) = auto_adjust_clone.lock() {
-                                    if *adjust_cfg {
-                                        eprintln!("[HOST] auto_adjust_lower_quality received");
-                                        let _ = nvenc_cmd_tx.send(NvencCommand::AutoAdjustLower);
-                                        println!("[HOST] auto_adjust_lower_quality");
-                                    }
-                                }
-                                return;
-                            }
-                        }
-
-                        if is_force_keyframe_message(text) {
-                            let now = now_millis();
-                            let prev = last_force_keyframe_at.load(Ordering::Relaxed);
-
-                            if now.saturating_sub(prev) >= 1000 {
-                                last_force_keyframe_at.store(now, Ordering::Relaxed);
-                                let _ = nvenc_cmd_tx.send(NvencCommand::ForceIdr);
-                                println!("[HOST] force_keyframe requested from client: {}", text);
-                            }
-
-                            return;
-                        }
-
-                        println!("[HOST] text message on input dc: {}", text);
-                    }
-                })
-            }));
-        }})
-    }));
+            tokio::spawn(async move {
+                handle_data_channel(
+                    dc,
+                    label,
+                    active_data_channel_labels,
+                    peer_state,
+                    current_controller,
+                    last_gamepad_seq,
+                    last_force_keyframe_at,
+                    last_auto_adjust_higher_at,
+                    last_auto_adjust_lower_at,
+                    xbox_controller,
+                    ps_controller,
+                    auto_adjust,
+                    nvenc_cmd_tx,
+                    xbox_rumble_tx,
+                    ps_rumble_tx,
+                    nvenc_err_rx,
+                    allowed_input
+                )
+                .await;
+            });
+        }
+    });
 
     // -------------------------------
     // VIDEO READER THREAD + PIPELINE DIAGNOSTICS
     // -------------------------------
-    const VIDEO_QUEUE_CAPACITY: usize = 16;
     let (tx_video, mut rx_video) = mpsc::channel::<QueuedVideoPacket>(VIDEO_QUEUE_CAPACITY);
     let last_nvenc_packet_at_reader = last_nvenc_packet_at.clone();
     let video_pipeline_metrics = Arc::new(VideoPipelineMetrics::default());
@@ -920,17 +713,25 @@ async fn main() -> Result<()> {
         }
     });
 
-    let video_track = webrtc_clone.video_track.clone();
+    let video_sender = webrtc_clone.clone();
     let last_video_sample_at_writer = last_video_sample_at.clone();
     let metrics_writer = video_pipeline_metrics.clone();
     let video_frame_duration_us_writer = video_frame_duration_us.clone();
 
+    let ice_connected_for_video = ice_connected.clone();
     tokio::spawn(async move {
         while let Some(queued_packet) = rx_video.recv().await {
+            // Drain and discard pre-connection frames so the bounded queue does not
+            // accumulate stale video while the browser offer/ICE handshake completes
+            if !ice_connected_for_video.load(Ordering::Acquire) {
+                last_video_sample_at_writer.store(now_millis(), Ordering::Relaxed);
+                continue;
+            }
+
             record_duration_us(
                 &metrics_writer.reader_to_writer_us_total,
                 &metrics_writer.reader_to_writer_us_max,
-                queued_packet.created_at.elapsed(),
+                queued_packet.created_at.elapsed()
             );
             metrics_writer.writer_received.fetch_add(1, Ordering::Relaxed);
 
@@ -941,18 +742,20 @@ async fn main() -> Result<()> {
                 .load(Ordering::Relaxed)
                 .max(1);
 
+            let timestamp = queued_packet.created_at;
             let sample = Sample {
                 data: Bytes::from(filtered),
+                timestamp,
                 duration: Duration::from_micros(duration_us),
-                ..Default::default()
+                ..Sample::new(timestamp)
             };
 
             let write_started = Instant::now();
-            let write_result = video_track.write_sample(&sample).await;
+            let write_result = video_sender.write_video_sample(&sample).await;
             record_duration_us(
                 &metrics_writer.write_sample_us_total,
                 &metrics_writer.write_sample_us_max,
-                write_started.elapsed(),
+                write_started.elapsed()
             );
             metrics_writer.write_attempts.fetch_add(1, Ordering::Relaxed);
 
@@ -1037,7 +840,7 @@ async fn main() -> Result<()> {
             if (packet_age > 3000 || sample_age > 3000)
                 && !video_watchdog_fired_wd.swap(true, Ordering::SeqCst)
             {
-                let _ = nvenc_cmd_tx_wd.send(NvencCommand::ForceIdr);
+                let _ = nvenc_cmd_tx_wd.try_send(NvencCommand::ForceIdr);
                 eprintln!(
                     "[VIDEO WATCHDOG] STALL DETECTED packet_age={}ms sample_age={}ms",
                     packet_age, sample_age
@@ -1050,30 +853,6 @@ async fn main() -> Result<()> {
         }
     });
 
-    let ice_connected = Arc::new(AtomicBool::new(false));
-    let ice_connected_for_cb = ice_connected.clone();
-
-    webrtc.peer.on_ice_connection_state_change(Box::new(move |s| {
-        println!("ICE: {:?}", s);
-
-        if s == RTCIceConnectionState::Connected || s == RTCIceConnectionState::Completed {
-            ice_connected_for_cb.store(true, Ordering::Release);
-
-            println!("[STATE] ICE_CONNECTED");
-            eprintln!("[HOST] audio command input enabled");
-            eprintln!("[HOST] commands: pid <number> / audio_stop / system");
-        }
-
-        if s == RTCIceConnectionState::Disconnected
-            || s == RTCIceConnectionState::Failed
-            || s == RTCIceConnectionState::Closed
-        {
-            println!("[STATE] ICE_DISCONNECTED");
-        }
-
-        Box::pin(async {})
-    }));
-   
     // Offer / Answer Auto Exchange
     println!("[HOST] WAITING_FOR_OFFER");
     let offer_json = loop {
@@ -1107,12 +886,16 @@ async fn main() -> Result<()> {
     // Start ICE Polling
     webrtc.start_client_candidate_polling().await;
 
+    // Send Allowed Input
+    let _ = webrtc.post_allowed_input(&allowed).await;
+    println!("[STATE] ALLOWED_INPUT_POSTED");
+
     println!("[STATE] ICE_WAITING");
 
     while !ice_connected.load(Ordering::Acquire) {
         if quit_rx.try_recv().is_ok() {
             println!("[STATE] EXITING");
-            return Ok(())
+            return Ok(());
         }
         sleep(Duration::from_millis(100)).await;
     }
@@ -1238,17 +1021,348 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn is_force_keyframe_message(text: &str) -> bool {
-    let t = text.trim();
+async fn data_channel_is_open(dc: &Arc<dyn DataChannel>) -> bool {
+    matches!(dc.ready_state().await, Ok(RTCDataChannelState::Open))
+}
 
-    t == "force_keyframe"
-        || t.contains("\"type\":\"force_keyframe\"")
-        || t.contains("\"type\": \"force_keyframe\"")
+async fn handle_data_channel(
+    dc: Arc<dyn DataChannel>,
+    label: String,
+    active_data_channel_labels: Arc<Mutex<HashSet<String>>>,
+    peer_state: Arc<Mutex<WebRtcPeerState>>,
+    current_controller: Arc<Mutex<VirtualPadType>>,
+    last_gamepad_seq: Arc<AtomicU32>,
+    last_force_keyframe_at: Arc<AtomicU64>,
+    last_auto_adjust_higher_at: Arc<AtomicU64>,
+    last_auto_adjust_lower_at: Arc<AtomicU64>,
+    xbox_controller: Arc<Mutex<Controller>>,
+    ps_controller: Arc<Mutex<Controller>>,
+    auto_adjust: Arc<Mutex<bool>>,
+    nvenc_cmd_tx: std::sync::mpsc::SyncSender<NvencCommand>,
+    xbox_rumble_tx: broadcast::Sender<XboxRumbleState>,
+    ps_rumble_tx: broadcast::Sender<PsRumbleState>,
+    nvenc_err_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<String>>>,
+    allowed_input: String
+) {
+    while let Some(event) = dc.poll().await {
+        match event {
+            DataChannelEvent::OnOpen => {
+                println!("[HOST] DataChannel OPEN: {}", label);
+                log_pc_state("DataChannel OPEN", &peer_state, &dc).await;
+
+                // Ping is sent on each opened channel
+                let dc_ping = dc.clone();
+                tokio::spawn(async move {
+                    loop {
+                        sleep(Duration::from_millis(10_000)).await;
+                        if !data_channel_is_open(&dc_ping).await {
+                            break;
+                        }
+
+                        let ping = json!({
+                            "type": DC_PING_TYPE,
+                            "t": now_millis(),
+                            "from": FROM_HOST
+                        })
+                        .to_string();
+
+                        if let Err(e) = dc_ping.send_text(&ping).await {
+                            eprintln!("[HOST] failed to send {}: {:?}", DC_PING_TYPE, e);
+                        }
+                    }
+                });
+
+                if label == INPUT_DATACHANNEL_LABEL {
+                    spawn_config_sender(dc.clone(), nvenc_err_rx.clone());
+                }
+
+                if label == CONTROLLER_DATACHANNEL_LABEL {
+                    spawn_rumble_sender(
+                        dc.clone(),
+                        current_controller.clone(),
+                        xbox_rumble_tx.clone(),
+                        ps_rumble_tx.clone()
+                    );
+                }
+            }
+            DataChannelEvent::OnMessage(message) => {
+                handle_data_channel_message(
+                    &label,
+                    message.data.as_ref(),
+                    &dc,
+                    &current_controller,
+                    &last_gamepad_seq,
+                    &last_force_keyframe_at,
+                    &last_auto_adjust_higher_at,
+                    &last_auto_adjust_lower_at,
+                    &xbox_controller,
+                    &ps_controller,
+                    &auto_adjust,
+                    &nvenc_cmd_tx,
+                    &allowed_input
+                )
+                .await;
+            }
+            DataChannelEvent::OnClose => {
+                println!("[HOST] DataChannel CLOSED: {}", label);
+                log_pc_state("DataChannel CLOSE", &peer_state, &dc).await;
+                break;
+            }
+            DataChannelEvent::OnClosing => {
+                println!("[HOST] DataChannel CLOSING: {}", label);
+            }
+            DataChannelEvent::OnError => {
+                eprintln!("[HOST] DataChannel error: {}", label);
+                log_pc_state("DataChannel ERROR", &peer_state, &dc).await;
+            }
+            DataChannelEvent::OnBufferedAmountLow | DataChannelEvent::OnBufferedAmountHigh => {}
+            _ => {}
+        }
+
+        if let Ok(mut active) = active_data_channel_labels.lock() {
+            active.remove(&label);
+        }
+    }
+}
+
+fn spawn_config_sender(
+    dc: Arc<dyn DataChannel>,
+    nvenc_err_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<String>>>
+) {
+    tokio::spawn(async move {
+        loop {
+            if !data_channel_is_open(&dc).await {
+                break;
+            }
+
+            let line = {
+                let mut rx = nvenc_err_rx.lock().await;
+                tokio::select! {
+                    line = rx.recv() => line,
+                    _ = sleep(Duration::from_millis(250)) => continue
+                }
+            };
+
+            let Some(line) = line else {
+                break;
+            };
+
+            if let Some(rest) = line.strip_prefix("[DC_SEND] CFG CHANGED ") {
+                match rest.trim().parse::<CfgSend>() {
+                    Ok(cfg) => {
+                        let config_message = json!({
+                            "type": CONFIG_TYPE,
+                            "fps": cfg.fps,
+                            "bps": cfg.bps,
+                            "from": FROM_HOST
+                        })
+                        .to_string();
+
+                        if let Err(e) = dc.send_text(&config_message).await {
+                            eprintln!("[HOST] failed to send dc_cfg: {:?}", e);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[HOST] invalid config: {:?} ({})", e, line);
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn spawn_rumble_sender(
+    dc: Arc<dyn DataChannel>,
+    current_controller: Arc<Mutex<VirtualPadType>>,
+    xbox_rumble_tx: broadcast::Sender<XboxRumbleState>,
+    ps_rumble_tx: broadcast::Sender<PsRumbleState>
+) {
+    tokio::spawn(async move {
+        let mut xbox_rumble_rx = xbox_rumble_tx.subscribe();
+        let mut ps_rumble_rx = ps_rumble_tx.subscribe();
+
+        loop {
+            if !data_channel_is_open(&dc).await {
+                break;
+            }
+
+            let selected_controller = current_controller
+                .lock()
+                .map(|controller| *controller)
+                .unwrap_or(VirtualPadType::Xbox360);
+
+            let rumble_message = if selected_controller == VirtualPadType::Xbox360 {
+                tokio::select! {
+                    result = xbox_rumble_rx.recv() => match result {
+                        Ok(rumble) => Some((rumble.large, rumble.small)),
+                        Err(broadcast::error::RecvError::Lagged(count)) => {
+                            eprintln!("[HOST] Xbox rumble broadcast lagged: {}", count);
+                            None
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break
+                    },
+                    _ = sleep(Duration::from_millis(100)) => None
+                }
+            } else {
+                tokio::select! {
+                    result = ps_rumble_rx.recv() => match result {
+                        Ok(rumble) => Some((rumble.large, rumble.small)),
+                        Err(broadcast::error::RecvError::Lagged(count)) => {
+                            eprintln!("[HOST] DualShock rumble broadcast lagged: {}", count);
+                            None
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break
+                    },
+                    _ = sleep(Duration::from_millis(100)) => None
+                }
+            };
+
+            let Some((large, small)) = rumble_message else {
+                continue;
+            };
+
+            let small = if small > 0 { small.max(120) } else { 0 };
+
+            let message = json!({
+                "type": RUMBLE_TYPE,
+                "large": large,
+                "small": small,
+                "duration_ms": RUMBLE_DURATION_MS
+            })
+            .to_string();
+
+            if let Err(e) = dc.send_text(&message).await {
+                eprintln!("[HOST] failed to send rumble: {:?}", e);
+                break;
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_data_channel_message(
+    label: &str,
+    data: &[u8],
+    dc: &Arc<dyn DataChannel>,
+    current_controller: &Arc<Mutex<VirtualPadType>>,
+    last_gamepad_seq: &Arc<AtomicU32>,
+    last_force_keyframe_at: &Arc<AtomicU64>,
+    last_auto_adjust_higher_at: &Arc<AtomicU64>,
+    last_auto_adjust_lower_at: &Arc<AtomicU64>,
+    xbox_controller: &Arc<Mutex<Controller>>,
+    ps_controller: &Arc<Mutex<Controller>>,
+    auto_adjust: &Arc<Mutex<bool>>,
+    nvenc_cmd_tx: &std::sync::mpsc::SyncSender<NvencCommand>,
+    allowed_input: &str
+) {
+    if data.len() > MAX_DATA_CHANNEL_MESSAGE_BYTES {
+        return;
+    }
+
+    // -------------------------------
+    // CONTROLLER
+    // -------------------------------
+    if label == CONTROLLER_DATACHANNEL_LABEL {
+        if !is_input_allowed(allowed_input, CONTROLLER_ALLOWED) {
+            return;
+        }
+
+        if data.len() != CONTROLLER_DATA_LEN1 && data.len() != CONTROLLER_DATA_LEN2 {
+            return;
+        }
+
+        let buttons = u16::from_le_bytes([data[0], data[1]]);
+        let lt = data[2];
+        let rt = data[3];
+        let lx = i16::from_le_bytes([data[4], data[5]]);
+        let ly = i16::from_le_bytes([data[6], data[7]]);
+        let rx = i16::from_le_bytes([data[8], data[9]]);
+        let ry = i16::from_le_bytes([data[10], data[11]]);
+
+        let sequence = if data.len() >= CONTROLLER_SEQ {
+            Some(u32::from_le_bytes([data[12], data[13], data[14], data[15]]))
+        } else {
+            None
+        };
+
+        let selected_controller = if data.len() >= CONTROLLER_DATA_LEN2 && data[CONTROLLER_SEQ] == 1 {
+            VirtualPadType::Xbox360
+        } else {
+            VirtualPadType::DualShock4
+        };
+
+        if let Ok(mut selected) = current_controller.lock() {
+            *selected = selected_controller;
+        }
+
+        let report = GamepadState {
+            buttons,
+            lt,
+            rt,
+            lx,
+            ly,
+            rx,
+            ry
+        };
+
+        match selected_controller {
+            VirtualPadType::Xbox360 => {
+                if let Ok(mut controller) = xbox_controller.lock() {
+                    if controller.client.is_none() {
+                        return;
+                    }
+
+                    if let Err(e) = controller.update(report) {
+                        eprintln!("[HOST] Xbox controller update failed: {:?}", e);
+                    }
+                }
+            }
+            VirtualPadType::DualShock4 | VirtualPadType::DualSenseCompat => {
+                if let Ok(mut controller) = ps_controller.lock() {
+                    if controller.client.is_none() {
+                        return;
+                    }
+
+                    if let Err(e) = controller.update(report) {
+                        eprintln!("[HOST] DualShock4/DualSense controller update failed: {:?}", e);
+                    }
+                }
+            }
+        }
+
+        if let Some(sequence) = sequence {
+            let previous = last_gamepad_seq.swap(sequence, Ordering::Relaxed);
+            if previous != 0 {
+                let expected = previous.wrapping_add(1);
+                if sequence != expected {
+                    println!(
+                        "[HOST GAMEPAD GAP] prev={} current={} lost_or_reordered={}",
+                        previous,
+                        sequence,
+                        sequence.wrapping_sub(expected)
+                    );
+                }
+            }
+        }
+
+        return;
+    }
+}
+
+fn command_args<'a>(line: &'a str, command: &str) -> Option<&'a str> {
+    let (name, args) = line.split_once(char::is_whitespace)?;
+
+    if name.eq_ignore_ascii_case(command.trim()) {
+        Some(args.trim())
+    } else {
+        None
+    }
 }
 
 fn spawn_stdin_router(
-    audio_cmd_tx: std::sync::mpsc::Sender<AudioCommand>,
-    nvenc_cmd_tx: std::sync::mpsc::Sender<NvencCommand>,
+    audio_cmd_tx: std::sync::mpsc::SyncSender<AudioCommand>,
+    nvenc_cmd_tx: std::sync::mpsc::SyncSender<NvencCommand>,
     quit_tx: std::sync::mpsc::Sender<()>,
     auto_adjust: Arc<Mutex<bool>>
 ) {
@@ -1258,49 +1372,63 @@ fn spawn_stdin_router(
         let stdin = io::stdin();
         for line in stdin.lock().lines() {
             let Ok(line) = line else { break };
+            
+            // Remove UTF-8 BOM if it exists at the beginning
+            let line = line.trim_start();
+            let line = line.strip_prefix('\u{feff}').unwrap_or(line);
             let line = line.trim();
 
-            if let Some((_, rest)) = line.split_once("change_stream ") {
+            if line.is_empty() {
+                continue;
+            }
+
+            if let Some(rest) = command_args(line, CHANGE_STREAM_COMMAND) {
                 match rest.trim().parse::<ModeChanger>() {
                     Ok(stream) => {
                         if let Ok(mut adjust_cfg) = auto_adjust.lock() {
                             *adjust_cfg = &stream.mode == AUTO_ADJUST_MODE;
                         }
-                        let _ = nvenc_cmd_tx.send(NvencCommand::ChangeStream(stream.screen.clone(), stream.mode.clone()));
+                        let _ = nvenc_cmd_tx.try_send(NvencCommand::ChangeStream(stream.screen.clone(), stream.mode.clone()));
                         eprintln!("[HOST] requested change stream: screen={} mode={}", stream.screen, stream.mode);
                     }
                     Err(e) => {
-                        eprintln!("[HOST] invalid screen: {:?} ({})", e, line);
+                        eprintln!("[HOST] invalid change-stream command: {:?}", e);
                     }
                 }
-            } else if let Some((_, rest)) = line.split_once("pid ") {
+            }
+            else if let Some(rest) = command_args(line, AUDIO_PID_COMMAND) {
                 match rest.trim().parse::<u32>() {
-                    Ok(pid) => {
-                        let _ = audio_cmd_tx.send(AudioCommand::UsePid(pid));
-                        eprintln!("[HOST] requested audio switch to pid={}", pid);
+                    Ok(pid) if pid > 0 => {
+                        let _ = audio_cmd_tx.try_send(AudioCommand::UsePid(pid));
+                        eprintln!("[HOST] requested audio switch to selected process");
+                    }
+                    Ok(_) => {
+                        eprintln!("[HOST] invalid PID: zero is not allowed");
                     }
                     Err(e) => {
-                        eprintln!("[HOST] invalid pid: {:?} ({})", e, line);
+                        eprintln!("[HOST] invalid PID: {:?}", e);
                     }
                 }
-            } else if line.eq_ignore_ascii_case("audio_stop") {
-                let _ = audio_cmd_tx.send(AudioCommand::Stop);
+            } 
+            else if line.eq_ignore_ascii_case(AUDIO_STOP_COMMAND) {
+                let _ = audio_cmd_tx.try_send(AudioCommand::Stop);
                 eprintln!("[HOST] requested audio stop");
-            } else if line.eq_ignore_ascii_case("system") {
-                let _ = audio_cmd_tx.send(AudioCommand::UseSystemMix);
+            } else if line.eq_ignore_ascii_case(AUDIO_SYSTEM_COMMAND) {
+                let _ = audio_cmd_tx.try_send(AudioCommand::UseSystemMix);
                 eprintln!("[HOST] requested audio switch to system mix");
-            } else if line.eq_ignore_ascii_case("quit") {
+            } else if line.eq_ignore_ascii_case(QUIT_COMMAND) {
                 let _ = quit_tx.send(());
                 std::process::exit(0);
             } else {
-                eprintln!("[HOST] commands: pid <number> / audio_stop / system / quit");
+                eprintln!("[HOST] {}", COMMAND_HELPER);
             }
         }
     });
 }
 
 fn spawn_audio_helper(pid: u32) -> Result<AudioHelper> {
-    let mut child = Command::new("ProcessAudioCapture.exe")
+    let helper_exe = companion_exe_path("ProcessAudioCapture.exe")?;
+    let mut child = Command::new(&helper_exe)
         .arg(pid.to_string())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -1316,7 +1444,8 @@ fn spawn_audio_helper(pid: u32) -> Result<AudioHelper> {
 }
 
 fn spawn_system_mix_helper() -> Result<AudioHelper> {
-    let mut child = Command::new("SystemMixCapture.exe")
+    let helper_exe = companion_exe_path("SystemMixCapture.exe")?;
+    let mut child = Command::new(&helper_exe)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
@@ -1375,6 +1504,13 @@ fn read_packet<R: Read>(r: &mut R) -> std::io::Result<Vec<u8>> {
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf)?;
     let len = u32::from_le_bytes(len_buf) as usize;
+
+    if len > MAX_ENCODED_VIDEO_PACKET_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("encoded packet length {} is outside the allowed range", len),
+        ));
+    }
 
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
@@ -1450,25 +1586,88 @@ fn now_millis() -> u64 {
 
 async fn log_pc_state(
     prefix: &str,
-    pc: &Arc<webrtc::peer_connection::RTCPeerConnection>,
-    dc: &webrtc::data_channel::RTCDataChannel
+    peer_state: &Arc<Mutex<WebRtcPeerState>>,
+    dc: &Arc<dyn DataChannel>
 ) {
-    println!("
-        [HOST] {}
-        time: {}
-        pcConnectionState: {:?}
-        iceConnectionState: {:?}
-        iceGatheringState: {:?}
-        signalingState: {:?}
-        dcReadyState: {:?}
-        dcBufferedAmount: {:?}",
+    let snapshot = peer_state.lock().map(|state| state.clone()).unwrap_or_default();
+    let label = dc.label().await.unwrap_or_else(|_| "<closed>".to_owned());
+    let ready_state = dc.ready_state().await;
+    let outstanding_bytes = dc.outstanding_bytes().await;
+
+    println!(
+        "\n[HOST] {}\ntime: {}\nDataChannel: {}\npcConnectionState: {}\niceConnectionState: {}\niceGatheringState: {}\n signalingState: {}\ndcReadyState: {:?}\ndcOutstandingBytes: {:?}",
         prefix,
         now_millis(),
-        pc.connection_state(),
-        pc.ice_connection_state(),
-        pc.ice_gathering_state(),
-        pc.signaling_state(),
-        dc.ready_state(),
-        dc.buffered_amount().await
-    )
+        label,
+        snapshot.connection,
+        snapshot.ice_connection,
+        snapshot.ice_gathering,
+        snapshot.signaling,
+        ready_state,
+        outstanding_bytes
+    );
+}
+
+fn validate_session_id(session_id: &str) -> Result<()> {
+    if session_id.is_empty()
+        || session_id.len() > SESSION_ID_LEN
+        || session_id.chars().any(char::is_control)
+        || session_id.trim() != session_id
+    {
+        return Err(anyhow!("invalid session ID format or length"));
+    }
+    Ok(())
+}
+
+fn companion_exe_path(file_name: &str) -> Result<PathBuf> {
+    let current_exe = std::env::current_exe()
+        .map_err(|e| anyhow!("failed to resolve current executable path: {:?}", e))?;
+    let directory = current_exe
+        .parent()
+        .ok_or_else(|| anyhow!("current executable has no parent directory"))?;
+    let path = directory.join(file_name);
+
+    if !path.is_file() {
+        return Err(anyhow!("required helper executable not found: {:?}", path));
+    }
+
+    Ok(path)
+}
+
+fn is_supported_data_channel_label(label: &str) -> bool {
+    label == INPUT_DATACHANNEL_LABEL
+        || label == CONTROLLER_DATACHANNEL_LABEL
+}
+
+fn is_input_allowed(allowed: &str, required: &str) -> bool {
+    // Accept a JSON string array or a common delimited string, but always compare
+    // complete permission tokens rather than substrings.
+    if let Ok(values) = serde_json::from_str::<Vec<String>>(allowed) {
+        return values.iter().any(|value| value == required);
+    }
+
+    allowed
+        .split(|character: char| {
+            character.is_ascii_whitespace()
+                || matches!(character, ',' | ';' | '|' | '+')
+        })
+        .any(|token| token == required)
+}
+
+fn allow_rate_limited_action(last_action_at: &AtomicU64, minimum_interval_ms: u64) -> bool {
+    let now = now_millis();
+
+    loop {
+        let previous = last_action_at.load(Ordering::Relaxed);
+        if now.saturating_sub(previous) < minimum_interval_ms {
+            return false;
+        }
+
+        if last_action_at
+            .compare_exchange_weak(previous, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
 }
