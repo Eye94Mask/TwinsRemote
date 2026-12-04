@@ -2147,31 +2147,31 @@ function startAnswerPolling() {
     }
 
     answerPollIntervalId = setInterval(async () => {
-    const targetPc = pc;
+        const targetPc = pc;
 
-    if (!targetPc || answerPollingRunning) return;
+        if (!targetPc || answerPollingRunning) return;
 
-    answerPollingRunning = true;
+        answerPollingRunning = true;
 
-    try {
-        const ok = await pollAnswerOnce(targetPc);
+        try {
+            const ok = await pollAnswerOnce(targetPc);
 
-        if (pc !== targetPc) return;
+            if (pc !== targetPc) return;
 
-        if (
-            ok &&
-            targetPc.signalingState === "stable"
-        ) {
-            clearInterval(answerPollIntervalId);
-            answerPollIntervalId = null;
+            if (
+                ok &&
+                targetPc.signalingState === "stable"
+            ) {
+                clearInterval(answerPollIntervalId);
+                answerPollIntervalId = null;
+            }
+        } catch (e) {
+            console.warn("pollAnswer failed", e);
+            log("[WARN] pollAnswer failed", e);
+        } finally {
+            answerPollingRunning = false;
         }
-    } catch (e) {
-        console.warn("pollAnswer failed", e);
-        log("[WARN] pollAnswer failed", e);
-    } finally {
-        answerPollingRunning = false;
-    }
-}, 500);
+    }, 500);
 }
 
 async function postClientCandidate(candidate) {
