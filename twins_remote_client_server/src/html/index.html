@@ -45,7 +45,7 @@
     <h2>TwinsRemote Client</h2>
     <div>
         <input id="sessionId" placeholder="session id" />
-        <button id="copySessionIdBtn" onclick="copySessionId()">Copy</button>
+        <button id="copySessionIdBtn">Copy</button>
     </div>
     <br>
 
@@ -75,13 +75,14 @@
     </div>
 
     <pre id="log"></pre>
-    <button id="save-log" onclick="downloadLogToFile()"></button>
+    <button id="save-log"></button>
 
-    <script>
-        // 現在のタイムスタンプ取得
+    <script nonce="__TWINS_CSP_NONCE_PLACEHOLDER__">
+        window.__WEBRTC_CONFIG_TOKEN__ = "__TWINS_WEBRTC_TOKEN_PLACEHOLDER__";
+        // Get the Current Timestamp
         const timestamp = Math.floor(Date.now() / 1000);
 
-        // JavaScriptファイルのURL
+        // URL of the JS file
         const scriptUrlWithTimestamp = "/client.js" + "?v=" + timestamp;
 
         const script = document.createElement("script");
