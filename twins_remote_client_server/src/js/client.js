@@ -2179,23 +2179,26 @@ async function postClientCandidate(candidate) {
 }
 
 async function pollHostCandidates() {
-    if (!pc) return;
+    const targetPc = pc;
+    if (!targetPc) return;
 
     try {
-        if (pc.remoteDescription && pendingRemoteCandidates.length > 0) {
-            await flushPendingRemoteCandidates();
-        }
-
         const json = await fetchJson(buildSessionUrl("/host-candidate"));
+
+        // If the PeerConnection changes during a connection, discard it
+        if (pc !== targetPc) return;
+
         if (!json || !Array.isArray(json.candidates)) return;
 
         for (const c of json.candidates) {
+            if (pc !== targetPc) return;
+
             if (!c || !c.candidate) continue;
 
             const key = candidateKey(c);
             if (seenRemoteCandidates.has(key)) continue;
 
-            if (!pc.remoteDescription) {
+            if (!targetPc.remoteDescription) {
                 pendingRemoteCandidates.push(c);
                 seenRemoteCandidates.add(key);
 
@@ -2203,9 +2206,11 @@ async function pollHostCandidates() {
                 continue;
             }
 
-            await pc.addIceCandidate(new RTCIceCandidate(c));
+            await targetPc.addIceCandidate(new RTCIceCandidate(c));
 
-            // Register after the addition is successful
+            // Check to see if the connection has switched during the additional processing
+            if (pc !== targetPc) return;
+
             seenRemoteCandidates.add(key);
 
             console.log("Host ICE candidate added:", c);
