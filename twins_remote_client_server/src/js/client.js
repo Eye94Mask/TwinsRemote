@@ -69,6 +69,9 @@ let seenRemoteCandidates = new Set();
 let pendingRemoteCandidates = [];
 
 let sessionId = null;
+let clientToken = null;
+let clientSessionPromise = null;
+let hostJoinSecret = null;
 let copySessionResetTimer = null;
 
 let turnEnabled = false;
@@ -745,38 +748,6 @@ function setNotices() {
             ticker.remove();
         }
     }
-}
-
-// =================================================
-// WebRTC stats モニタリング
-// =================================================
-async function monitorVideoStats(videoReceiver, abortSignal) {
-    while (!abortSignal.aborted) {
-        try {
-            await videoReceiver.getStats();
-        } catch (e) {
-            if (!abortSignal.aborted) {
-                console.error("[monitorVideoStats error]", e);
-                log("[ERR] [monitorVideoStats error]", e);
-            }
-        }
-
-        await sleep(1000);
-    }
-}
-
-function sleep(ms) {
-    return new Promise(r => setTimeout(r, ms));
-}
-
-function setStatus(state, text) {
-    const el = document.getElementById("status");
-    if (!el) return;
-
-    el.className = "";
-    el.id = "status";
-    el.classList.add(state);
-    el.textContent = text;
 }
 
 // ==================================
@@ -2050,6 +2021,8 @@ async function fetchAllowedInput() {
 
         controllerAllowed = allowed.includes(CONTROLLER_ALLOWED);
         isAllowedChecked = true;
+
+        log("controllerAllowed = " + controllerAllowed);
 
         if (allowedInputIntervalId) {
             clearInterval(allowedInputIntervalId);
@@ -3788,35 +3761,71 @@ window.downloadLogToFile = downloadLogToFile;
 // =================================================
 let wakeLock = null;
 
-if (navigator.userAgent.match(/(iPhone|iPad|iPod|Android)/i)) {
-    // mobile
-    document.addEventListener("visibilitychange", async () => {
-        if (document.visibilityState === "visible") {
-            setTimeout(startWakeLock, 100);
-        }
+document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+        startWakeLock();
+    } else {
+        releaseWakeLock();
+    }
+});
 
-        if (document.visibilityState === "hidden") {
-            setTimeout(releaseWakeLock, 100);
-        }
-    });
-} else {
-    window.addEventListener("focus", () => {
-        setTimeout(startWakeLock, 100);
-    });
-    window.addEventListener("blur", async () => {
-        sendReleaseAll();
-        setTimeout(releaseWakeLock, 100);
-    });
-}
+// デスクトップでウィンドウにフォーカスが戻った場合にも再取得
+window.addEventListener("focus", () => {
+    if (document.visibilityState === "visible") {
+        startWakeLock();
+    }
+});
 
 async function startWakeLock() {
-    wakeLock = await navigator.wakeLock.request("screen");
+    // Environments Not Compatible with the API
+    if (!("wakeLock" in navigator)) return;
+
+    // If the page isn't displayed, don't retrieve it.
+    if (document.visibilityState !== "visible") return;
+
+    // If you've already obtained it, do nothing.
+    if (wakeLock && !wakeLock.released) return;
+
+    try {
+        const sentinel = await navigator.wakeLock.request("screen");
+
+        // If the page disappears during the retrieval process
+        if (document.visibilityState !== "visible") {
+            await sentinel.release();
+            return;
+        }
+
+        wakeLock = sentinel;
+
+        // If the Wake Lock is released by the browser
+        sentinel.addEventListener("release", () => {
+            if (wakeLock === sentinel) {
+                wakeLock = null;
+                log("End ScreenWakeLock");
+            }
+        });
+
+    } catch (error) {
+        // This can happen normally, such as when a page is hidden.
+        if (error.name === "NotAllowedError") {
+            return;
+        }
+
+        console.error("Failed to acquire WakeLock:", error);
+    }
 }
 
 async function releaseWakeLock() {
-    if (wakeLock == null) return;
-    log("End ScreenWakeLock");
-    await wakeLock.release();
+    if (wakeLock === null) return;
+
+    const sentinel = wakeLock;
+    wakeLock = null;
+
+    try {
+        await sentinel.release();
+    } catch (error) {
+        console.error("Failed to release WakeLock:", error);
+    }
 }
 
 // ===========================
