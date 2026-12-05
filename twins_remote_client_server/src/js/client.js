@@ -4,10 +4,11 @@ import english from "./locales/en-US.json" with {type: 'json'};;
 let pc;
 let inputDc = null;
 let controllerDc = null;
-let gamepadIndex = null;
 
 let remoteAudioStream = new MediaStream();
 let sessionEnded = false;
+let sessionEndPromise = null;
+let connectionStartReported = false;
 
 let statsIntervalId = null;
 let rtcSummaryIntervalId = null;
@@ -15,6 +16,18 @@ let measureQualityIntervalId = null;
 let videoStatsMonitorAbort = null;
 let hostCandidatePollIntervalId = null;
 let answerPollIntervalId = null;
+let allowedInputIntervalId = null;
+
+let videoWatchdogRunning = false;
+let answerPollingRunning = false;
+let hostCandidatePollingRunning = false;
+let statsMonitorRunning = false;
+let measureQualityRunning = false;
+let allowedInputFetchRunning = false;
+let pendingCandidateFlushRunning = false;
+
+let isAllowedChecked = false;
+const CONTROLLER_ALLOWED = "controller";
 
 let audioEl = null;
 let videoEl = null;
@@ -26,7 +39,7 @@ let streamSource = null;
 let videoProcessor = null;
 let videoReader = null;
 let processorAbort = null;
-let renderLoopActive = false;
+let renderLoopState = null;
 
 let latestFrame = null;
 let lastFrameArrivedAt = 0;
@@ -56,6 +69,9 @@ let seenRemoteCandidates = new Set();
 let pendingRemoteCandidates = [];
 
 let sessionId = null;
+let clientToken = null;
+let clientSessionPromise = null;
+let hostJoinSecret = null;
 let copySessionResetTimer = null;
 
 let turnEnabled = false;
@@ -152,7 +168,7 @@ const MIDDLE_PLAYBACKRATE = 1.04;
 const WEAK_PLAYBACKRATE = 1.03;
 
 // ==================================
-// 画質自動調整 - 画質を下げる
+// Auto Adjustment - Lower Quality
 // ==================================
 const AUTO_ADJUST_LOWER_QUALITY_COOLDOWN_MS = 15000;
 
@@ -180,7 +196,7 @@ let continualDesteriorationIndex = 0;
 let continualDesterioration = Array.from({ length: CONSECUTIVE_CONTINUAL_DETERIORATION_SPAN_SEC }, () => false);
 
 // ==================================
-// 画質自動調整 - 画質を上げる
+// Auto Adjustment - Higher Quality
 // ==================================
 const DETECT_GOOD_CONDITION_LOSS_RATIO = 0.005;
 const DETECT_GOOD_CONDITION_RTT_MS = 30;
@@ -196,7 +212,7 @@ let continualGoodBps = Array.from({ length: DETECT_GOOD_CONDITION_BPS_SPAN_SEC }
 let goodRtcConditionStart = null;
 
 // ==================================
-// 画質自動調整 COMMON
+// Auto Adjustment COMMON
 // ==================================
 const HISTORY_SIZE = 10;
 const AUTO_ADJUST_EXCEPTION_COOLDOWN_MS = 5000; 
@@ -223,7 +239,7 @@ let rttHistory = Array.from({ length: HISTORY_SIZE }, () => -1);
 
 // =======================================================================================
 // "relay-test" | "normal" | "stun-first"
-// !!!! リリース前には絶対に const ICE_MODE = "normal"; に変更すること !!!!
+// !!!! Be sure to change this to `const ICE_MODE = “normal”;` before release !!!!
 // =======================================================================================
 const ICE_MODE = "normal";
 
@@ -236,7 +252,7 @@ const BAD_RTT_LIMIT = 3;
 const ICE_RESTART_COOLDOWN_MS = 15000;
 
 // =================================================
-// Cap 外し予防
+// Cap Removal Prevention
 // =================================================
 const COUNT_LIMIT_OF_CAP_VIOLATION = 4;
 
@@ -252,7 +268,24 @@ let lastVideoBytesAt = null;
 let relayMonitorIntervalId = null;
 let lastPostedNetworkMode = null;
 
+let relayMonitorRunning = false;
+
 let lastTurnServer = "";
+
+function getRelayCandidate(stats, selectedPair) {
+    const local = stats.get(selectedPair.localCandidateId);
+    const remote = stats.get(selectedPair.remoteCandidateId);
+
+    if (local?.candidateType === "relay") {
+        return local;
+    }
+
+    if (remote?.candidateType === "relay") {
+        return remote;
+    }
+
+    return null;
+}
 
 function estimateVideoBitrateBps(report) {
     const now = nowMs();
@@ -310,13 +343,14 @@ function checkCapViolation(report, bitrateBps, isRelay) {
     return false;
 }
 
-function disconnectForCapViolation(report, bitrateBps) {
+async function disconnectForCapViolation(report, bitrateBps) {
     console.warn("[CAP VIOLATION] disconnecting", {
         width: report.frameWidth,
         height: report.frameHeight,
         fps: report.framesPerSecond,
         bitrateMbps: bitrateBps ? bitrateBps / 1_000_000 : null
     });
+
     log("[WARN] [CAP VIOLATION] disconnecting", {
         width: report.frameWidth,
         height: report.frameHeight,
@@ -330,11 +364,18 @@ function disconnectForCapViolation(report, bitrateBps) {
     log("!!! [WARN] Cap Violation is detected !!!");
     log("!!! Disconnected from the host !!!");
 
-    try {
-        pc?.close();
-    } catch(_) {}
+    const turnName = lastTurnServer;
+    lastTurnServer = "";
 
-    pc = null;
+    cleanupPeerConnection();
+
+    try {
+        if (turnName !== "") {
+            await fetchTurnEnd(turnName, true, false);
+        }
+    } finally {
+        await requestSessionEnd();
+    }
 }
 
 // =================================================
@@ -362,42 +403,23 @@ function stopDataChannelKeepalive() {
     }
 }
 
-function handleDataChannelDead(reason) {
-    if (reconnecting) return;
-    reconnecting = true;
-
-    console.warn("[dc.dead]", reason);
-    log("[WARN] [dc.dead]", reason);
-
-    stopDataChannelKeepalive();
-
-    try {
-        if (inputDc && inputDc.readyState !== "closed") {
-            inputDc.close();
-        }
-        if (controllerDc && controllerDc.readyState !== "closed") {
-            controllerDc.close();
-        }
-    } catch {}
-
-    try {
-        if (pc && pc.signalingState !== "closed") {
-            pc.close();
-        }
-    } catch {}
-}
-
-// =================================================
-// コントローラー制御
-// =================================================
+// ==================================
+// Controller Control
+// ==================================
+let gamepadIndex = null;
 let lastGamepadPacket = null;
 let lastGamepadSendAt = 0;
 let gamepadSeq = 0;
 let lastGamepadSendLogAt = 0;
+let controllerActivated = true;
+let controllerAllowed = false;
 
-const GAMEPAD_SEND_INTERVAL_MS = 16;    // 最大60Hz
-const GAMEPAD_KEEPALIVE_MS = 500;       // 入力がない場合は0.5秒に1回
-const GAMEPAD_BUFFER_LIMIT = 16 * 1024; // 詰まり防止
+let controllerDcLastPingAt = 0;
+let controllerDcLastPongAt = 0;
+
+const GAMEPAD_SEND_INTERVAL_MS = 16;    // Max60Hz
+const GAMEPAD_KEEPALIVE_MS = 500;       // If there is no input, once every 0.5 seconds
+const GAMEPAD_BUFFER_LIMIT = 16 * 1024; // Clog Prevention
 const AXIS_DEADZONE = 0.05;
 const GAMEPAD_PACKET_SIZE = 12;
 
@@ -459,7 +481,7 @@ function buildGamepadPacket(gamepad, seq) {
     }
 
     view.setUint32(12, seq, true);
-
+    
     view.setUint8(16, isXbox);
     return buf;
 }
@@ -485,6 +507,7 @@ function startGamepadLoop() {
 
         if (!controllerDc || controllerDc.readyState !== "open") { return; }
         if (gamepadIndex == null) { return; }
+        if (!controllerActivated || !controllerAllowed) { return; }
 
         const gamepads = navigator.getGamepads();
         const gamepad = gamepads[gamepadIndex];
@@ -494,11 +517,7 @@ function startGamepadLoop() {
         const now = nowMs();
         if (now - lastGamepadSendAt < GAMEPAD_SEND_INTERVAL_MS) { return; }
 
-        if (controllerDc.bufferedAmount > GAMEPAD_BUFFER_LIMIT) {
-            console.warn("[GAMEPAD] skip send: bufferedAmount = ", dcKeepaliveTimer.bufferedAmount);
-            log("[WARN] [GAMEPAD] skip send: bufferedAmount = ", dcKeepaliveTimer.bufferedAmount);
-            return;
-        }
+        if (controllerDc.bufferedAmount > GAMEPAD_BUFFER_LIMIT) { return; }
 
         const seq = (gamepadSeq + 1) >>> 0;
         const packet = buildGamepadPacket(gamepad, seq);
@@ -555,7 +574,7 @@ async function handleRumbleMessage(msg) {
 
     await applyRumbleState();
 
-    // ホストから振動停止通知が来ない / 落ちた場合の保険
+    // No vibration stop notification from the host / Insurance in case of a crash
     rumbleTimer = setTimeout(async () => {
         currentRumble.large = 0;
         currentRumble.small = 0;
@@ -594,7 +613,7 @@ async function applyRumbleState() {
         }
     } catch (e) {
         console.warn("[RUMBLE] apply failed", e);
-        log("[RUMBLE] apply failed", e);
+        log("[WARN] [RUMBLE] apply failed", e);
     }
 }
 
@@ -649,144 +668,15 @@ function encodeButtons(gamepad) {
     if (gamepad.buttons[14]?.pressed) b |= 1 << 2;
     if (gamepad.buttons[15]?.pressed) b |= 1 << 3;
 
-    // PS / Xbox ボタンはクライアント・ホストどちらでも作動し、誤操作の原因になるのでホストには送らない無効
     // if (gamepad.buttons[16]?.pressed) b |= 1 << 10;
-
     if (gamepad.buttons[17]?.pressed) b |= 1 << 11;
 
     return b;
 }
 
-// =================================================
-// WebRTC stats モニタリング
-// =================================================
-async function monitorVideoStats(videoReceiver, abortSignal) {
-    while (!abortSignal.aborted) {
-        try {
-            await videoReceiver.getStats();
-        } catch (e) {
-            if (!abortSignal.aborted) {
-                console.error("[monitorVideoStats error]", e);
-                log("[ERR] [monitorVideoStats error]", e);
-            }
-        }
-
-        await sleep(1000);
-    }
-}
-
-function sleep(ms) {
-    return new Promise(r => setTimeout(r, ms));
-}
-
-function setStatus(state, text) {
-    const el = document.getElementById("status");
-    if (!el) return;
-
-    el.className = "";
-    el.id = "status";
-    el.classList.add(state);
-    el.textContent = text;
-}
-
-function setupDataChannel(channel, controller) {
-    inputDc = channel;
-    controllerDc = controller;
-
-    inputDc.onopen = () => {
-        console.log("Input DataChannel open");
-        log("Input DataChannel open");
-    };
-
-    inputDc.onclose = () => {
-        console.log("Input DataChannel closed");
-        log("Input DataChannel closed");
-    };
-
-    inputDc.onerror = (err) => {
-        console.error("Input DataChannel error", err);
-        log("Input DataChannel error", err);
-    };
-
-    inputDc.onmessage = async (ev) => {
-        console.log("Input DataChannel message:", ev.data);
-
-        if (typeof ev.data !== "string") { return; }
-
-        let msg;
-        try {
-            msg = JSON.parse(ev.data);
-        } catch {
-            return;
-        }
-
-        if (msg.type === "dc_ping") {
-            if (inputDc?.readyState === "open") {
-                inputDc.send(JSON.stringify({
-                    type: "dc_pong",
-                    t: msg.t,
-                    receivedAt: Date.now()
-                }));
-            }
-            return;
-        }
-
-        if (msg.type === "dc_pong") {
-            dcLastPongAt = Date.now();
-            console.log("[dc.keepalive] pong", {
-                rtt: dcLastPongAt - msg.t,
-                dcBufferedAmount: inputDc.bufferedAmount,
-            });
-            return;
-        }
-
-        if (msg.type == "config") {
-            resetAutoAdjustVariables();
-            currentOriginalAverageBitrate = msg.bps;
-            currentOriginalFps = msg.fps;
-            configChangedAt = nowMs();
-        }
-    };
-
-    controllerDc.onopen = () => {
-        console.log("Controller DataChannel open");
-        log("Controller DataChannel open");
-        startGamepadLoop();
-    };
-
-    controllerDc.onclose = () => {
-        console.log("Controller DataChannel close");
-        log("Controller DataChannel close")
-    }
-
-    controllerDc.onerror = (err) => {
-        console.error("Controller DataChannel error", err);
-        log("[ERR] Controller DataChannel error", err);
-    }
-
-    controllerDc.onmessage = async (ev) => {
-        console.log("Controller DataChannel message:", ev.data);
-
-        if (typeof ev.data !== "string") { return; }
-
-        let msg;
-        try {
-            msg = JSON.parse(ev.data);
-        } catch {
-            return;
-        }
-
-        if (msg.type === "rumble") {
-            console.log("[RUMBLE] received from host", msg);
-            await handleRumbleMessage(msg);
-            return;
-        }
-    }
-}
-
-// =================================================
-// お知らせ
-// =================================================
+// ==================================
+// Notification
+// ==================================
 function getNoticesByLanguage() {
     const selectedLanguage = document.getElementById("language-select").value;
     switch (selectedLanguage) {
@@ -860,17 +750,17 @@ function setNotices() {
     }
 }
 
-// =================================================
-// クライアント処理
-// =================================================
+// ==================================
+// Client Processing
+// ==================================
 async function load() {
     loadLanguage();
     await startWakeLock();
     await fetchTtlSeconds();
     await fetchNotifications();
-    sessionTimeoutMessage = setTimeout(await sessionTimeout, ttlSeconds);
+    sessionTimeoutMessage = setTimeout(sessionTimeout, ttlSeconds);
     setUserId();
-    
+
     setNotices();
 
     const selectedSubtitle = splashSubtitles[getRandomInt(splashSubtitles.length)];
@@ -942,17 +832,11 @@ async function load() {
         sessionIdEl.value = generateSessionId();
     }
 
-    document.addEventListener("fullscreenchange", () => {
-        const btn = document.getElementById("fullscreenBtn");
-        if (!btn) return;
-        btn.textContent = document.fullscreenElement ? locale.exitFullScreen : locale.fullScreen;
-    });
-
     try {
         await connect();
     } catch (e) {
         console.error("initial connect failed", e);
-        log("[ERR] Initial connect failed", e);
+        log("[ERR] initial connect failed", e);
     }
 
     startSplash();
@@ -979,13 +863,6 @@ function startSplash() {
 
 async function sessionTimeout() {
     await releaseWakeLock();
-
-    if (!sessionEnded) {
-        await fetchTurnEnd(lastTurnServer, false, true);
-        await fetchSessionEnd();
-        sessionEnded = true;
-    }
-
     if (!alert(locale.invalidToken)) {
         location.reload();
     }
@@ -1037,7 +914,7 @@ function nowMs() {
 }
 
 // =================================================
-// ログ
+// Log
 // =================================================
 function log(...args) {
     const el = document.getElementById("log");
@@ -1071,58 +948,6 @@ function showToast(message, type = "info") {
     showToast._timer = setTimeout(() => {
         toast.classList.remove("show");
     }, 1800);
-}
-
-async function logSelectedCandidatePair(pc) {
-    const stats = await pc.getStats();
-
-    let selectedPair = null;
-    let localCandidate = null;
-    let remoteCandidate = null;
-
-    stats.forEach(report => {
-        if (report.type === "candidate-pair" && report.state === "succeeded" && report.nominated) {
-            selectedPair = report;
-        }
-    });
-
-    if (!selectedPair) {
-        stats.forEach(report => {
-            if (report.type === "transport" && report.selectedCandidatePairId) {
-                selectedPair = stats.get(report.selectedCandidatePairId);
-            }
-        });
-    }
-
-    if (selectedPair) {
-        if (selectedPair.localCandidateId) {
-            localCandidate = stats.get(selectedPair.localCandidateId);
-        }
-        if (selectedPair.remoteCandidateId) {
-            remoteCandidate = stats.get(selectedPair.remoteCandidateId);
-        }
-
-        console.log("=== SELECTED CANDIDATE PAIR ===");
-        console.log("pair:", selectedPair);
-        console.log("local:", localCandidate);
-        console.log("remote:", remoteCandidate);
-
-        console.log("summary:", {
-            state: selectedPair.state,
-            nominated: selectedPair.nominated,
-            currentRoundTripTime: selectedPair.currentRoundTripTime,
-            availableOutgoingBitrate: selectedPair.availableOutgoingBitrate,
-            availableIncomingBitrate: selectedPair.availableIncomingBitrate,
-            localCandidateType: localCandidate?.candidateType,
-            localProtocol: localCandidate?.protocol,
-            remoteCandidateType: remoteCandidate?.candidateType,
-            remoteProtocol: remoteCandidate?.protocol,
-            localAddress: localCandidate?.address,
-            remoteAddress: remoteCandidate?.address
-        });
-    } else {
-        console.log("selected candidate pair not found");
-    }
 }
 
 async function logRtcSummary(pc) {
@@ -1177,13 +1002,13 @@ function logPcState(prefix, pc, inputDc, controllerDc) {
         inputDcReadyState: inputDc?.readyState,
         inputDcBufferedAmount: inputDc?.bufferedAmount,
         controllerDcReadyState: controllerDc?.readyState,
-        controllerDcBufferedAmount: controllerDc?.bufferedAmount,
+        controllerDcBufferedAmount: controllerDc?.bufferedAmount
     });
 }
 
-// ==================================
-// 画質自動調整 - 画質を下げる
-// ==================================
+// =================================================
+// Auto Adjust - Lower Quality
+// =================================================
 function detectSeriousDeterioration(bps, ratio, rtt) {
     // ========================================================================================================================================
     // パケット損失率: {SERIOUS_DETERIORATION_RATIO * 100}%以上
@@ -1309,15 +1134,18 @@ function sendRequestLowerQuality(seriousReason, continualReason) {
         console.log("[CLIENT] sent auto_adjust request: " + type);
         console.log("[CLIENT] serious reason: " + seriousReason);
         console.log("[CLIENT] continual reason: " + continualReason);
+        log("[CLIENT] sent auto_adjust request: " + type);
+        log("[CLIENT] serious reason: " + seriousReason);
+        log("[CLIENT] continual reason: " + continualReason);
     } catch (e) {
         console.warn("[CLIENT] auto_adjust send failed: ", e);
         log("[CLIENT] auto_adjust send failed: ", e);
     }
 }
 
-// ==================================
-// 画質自動調整 - 画質を上げる
-// ==================================
+// =================================================
+// Auto Adjust - Higher Quality
+// =================================================
 function detectGoodConditionOfLossRatio(ratio) {
     // ========================================================================================================================================
     // パケット損失率: 今回のパケット損失率が{DETECT_GOOD_CONDITION_LOSS_RATIO * 100}%未満の範囲
@@ -1431,15 +1259,16 @@ function sendRequestHigherQuality() {
     try {
         inputDc.send(msg);
         console.log("[CLIENT] sent auto_adjust request: " + type);
+        log("[CLIENT] sent auto_adjust request: " + type);
     } catch (e) {
         console.warn("[CLIENT] auto_adjust send failed: ", e);
         log("[CLIENT] auto_adjust send failed: ", e);
     }
 }
 
-// ==================================
-// 画質自動調整Utils
-// ==================================
+// =================================================
+// Auto Adjust Utils
+// =================================================
 function getAverageFrom(array) {
     const validValues = array.filter(
         v => Number.isFinite(v) && v >= 0
@@ -1466,6 +1295,7 @@ function updateRttReference(isGoodCondition) {
     }
 
     let recentRtts = [];
+    console.log("[CHECK] RTT", rttHistory);
     for (let i = 1; i <= RTT_STABLE_COUNT; i++) {
         const v = rttHistory[(historyIndex - i + HISTORY_SIZE) % HISTORY_SIZE];
 
@@ -1697,7 +1527,6 @@ function resetAutoAdjustVariables() {
     lastPacketsLost = 0;
     lastPacketsReceived = 0;
     currentOriginalAverageBitrate = 0;
-    currentOriginalFps = 0;
     lastStatsTime = 0;
     configChangedAt = 0;
     lastAdjustQualityRequestAt = 0;
@@ -1709,19 +1538,50 @@ function resetAutoAdjustVariables() {
 }
 
 // =================================================
-// セッションID
+// Session ID
 // =================================================
+function generateRandomId() {
+    if (!window.crypto?.getRandomValues) {
+        throw new Error("Secure random generator is unavailable");
+    }
+
+    const bytes = new Uint8Array(32);
+    window.crypto.getRandomValues(bytes);
+
+    return Array.from(bytes)
+        .map(b => b.toString(16).padStart(2, "0"))
+        .join("");
+}
+
 function generateSessionId() {
     if (window.crypto?.randomUUID) {
         return window.crypto.randomUUID();
     }
-    return Math.random().toString(36).slice(2, 10);
+    return generateRandomId();
 }
 
 async function copySessionId() {
     const btn = document.getElementById("copySessionIdBtn");
-    const text = document.getElementById("sessionId")?.value || sessionId || "";
+    const currentSessionId = document.getElementById("sessionId")?.value?.trim() || sessionId || getOrCreateSessionId();
 
+    sessionId = currentSessionId;
+    if (!hostJoinSecret) {
+        hostJoinSecret = generateRandomId();
+    }
+
+    try {
+        // Ensure the copied credentials already correspond to a registered server session
+        await createClientSession();
+    } catch (e) {
+        console.warn("failed to prepare session information", e);
+        log("[WARN] failed to prepare session information", e);
+        showToast(locale.failedToCopySessionId, "error");
+        return;
+    }
+
+    // Both values are required by the host. Keep the secret out of console logs and URLs
+    const text = `Session ID: ${currentSessionId}\n Host Join Secret: ${hostJoinSecret}`;
+    
     if (!btn) {
         try {
             await navigator.clipboard.writeText(text);
@@ -1802,10 +1662,10 @@ function buildSessionAndUserUrl(path) {
 }
 
 // =================================================
-// 音声
+// Audio
 // =================================================
 function setAudioUiState(state) {
-    const area = document.getElementById("audioCtrl");
+    const area = document.getElementById("makeImg");
     if (!area) return;
     area.dataset.audioState = state;
 }
@@ -1838,7 +1698,7 @@ async function onEnableAudio() {
 }
 
 // =================================================
-// リクエスト
+// Request
 // =================================================
 function sendForceKeyframe(reason) {
     const now = nowMs();
@@ -1851,7 +1711,7 @@ function sendForceKeyframe(reason) {
     const msg = JSON.stringify({
         type: "force_keyframe",
         reason,
-        ts: Date.now(),
+        ts: Date.now()
     });
 
     try {
@@ -1865,7 +1725,7 @@ function sendForceKeyframe(reason) {
 }
 
 // =================================================
-// 情報提供・収集
+// Offering / Retrieving Infomation
 // =================================================
 function reloadIfRestored() {
     const navEntries = performance.getEntriesByType("navigation");
@@ -1889,15 +1749,8 @@ window.addEventListener("pageshow", (event) => {
     reloadIfRestored();
 });
 
-addEventListener("beforeunload", async () => {
-    if (!sessionEnded) {
-        try {
-            await fetchTurnEnd(lastTurnServer, false, true);
-            await fetchSessionEnd();
-        } catch(e) {}
-    }
-
-    sessionEnded = true;
+addEventListener("pagehide", async () => {
+    requestSessionEnd({ keepalive: true });
 });
 
 function setUserId() {
@@ -1946,13 +1799,74 @@ async function fetchWebRtcConfig() {
     return await res.json();
 }
 
+async function createClientSession() {
+    if (clientToken) {
+        return;
+    }
+
+    if (clientSessionPromise) {
+        return clientSessionPromise;
+    }
+
+    if (!sessionId) {
+        throw new Error("sessionId is not set");
+    }
+
+    if (!hostJoinSecret) {
+        hostJoinSecret = generateRandomId();
+    }
+
+    clientSessionPromise = (async () => {
+        const res = await fetch("/create-session", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            cache: "no-store",
+            body: JSON.stringify({
+                sessionId,
+                hostJoinSecret
+            })
+        });
+
+        if (!res.ok) {
+            const text = await res.text().catch(() => "");
+            throw new Error(`failed to create session: ${res.status} ${text}`);
+        }
+
+        const json = await res.json();
+        if (typeof json.clientToken !== "string" || json.clientToken.length < 32) {
+            throw new Error("invalid client token response");
+        }
+
+        clientToken = json.clientToken;
+    })();
+
+    try {
+        await clientSessionPromise;
+    } finally {
+        clientSessionPromise = null;
+    }
+}
+
+function getClientAuthHeaders(extra = {}) {
+    if (!clientToken) {
+        throw new Error("client participant token is not ready");
+    }
+
+    return {
+        ...extra,
+        "Authorization": `Bearer ${clientToken}`
+    };
+}
+
 async function fetchSessionStart() {
     const userId = localStorage.getItem("userId");
     const res = await fetch(buildSessionUrl("/start-twins-remote"), {
         method: "POST",
-        headers: {
+        headers: getClientAuthHeaders({
             "Content-Type": "application/json"
-        },
+        }),
         body: JSON.stringify({userId})
     });
 
@@ -1966,9 +1880,9 @@ async function fetchConnectionStart() {
     const userId = localStorage.getItem("userId");
     const res = await fetch(buildSessionUrl("/start-connection-twins-remote"), {
         method: "POST",
-        headers: {
+        headers: getClientAuthHeaders({
             "Content-Type": "application/json"
-        },
+        }),
         body: JSON.stringify({userId})
     });
 
@@ -1978,14 +1892,15 @@ async function fetchConnectionStart() {
     }
 }
 
-async function fetchSessionEnd() {
+async function fetchSessionEnd({ keepalive = false } = {}) {
     const userId = localStorage.getItem("userId");
     const res = await fetch(buildSessionUrl("/end-twins-remote"), {
         method: "POST",
-        headers: {
+        headers: getClientAuthHeaders({
             "Content-Type": "application/json"
-        },
-        body: JSON.stringify({userId})
+        }),
+        body: JSON.stringify({userId}),
+        keepalive
     });
 
     if (!res.ok) {
@@ -1994,15 +1909,40 @@ async function fetchSessionEnd() {
     }
 }
 
+function requestSessionEnd({ keepalive = false } = {}) {
+    if (!clientToken || sessionEnded) {
+        return;
+    }
+
+    // Prevent duplicate termination requests.
+    if (sessionEndPromise) {
+        return sessionEndPromise;
+    }
+
+    sessionEndPromise = fetchSessionEnd({ keepalive })
+        .then(() => {
+            sessionEnded = true;
+        })
+        .catch((e) => {
+            console.warn("failed to notify session end", e);
+            log("[WARN] failed to notify session end", e);
+        })
+        .finally(() => {
+            sessionEndPromise = null;
+        });
+    
+    return sessionEndPromise;
+}
+
 async function fetchTurnStart(turnName = "") {
     const userId = localStorage.getItem("userId");
     if (turnName === "") { return; }
     
     const res = await fetch(buildSessionUrl("/start-relay-communication"), {
         method: "POST",
-        headers: {
+        headers: getClientAuthHeaders({
             "Content-Type": "application/json"
-        },
+        }),
         body: JSON.stringify({
             userId,
             turnName,
@@ -2016,15 +1956,16 @@ async function fetchTurnStart(turnName = "") {
         throw new Error("failed to fetch start relay communication: " + text);
     }
 }
+
 async function fetchTurnEnd(turnName = "", violation = false, sessionEnd = false) {
     const userId = localStorage.getItem("userId");
     if (turnName === "") { return; }
 
     const res = await fetch(buildSessionUrl("/end-relay-communication"), {
         method: "POST",
-        headers: {
+        headers: getClientAuthHeaders({
             "Content-Type": "application/json"
-        },
+        }),
         body: JSON.stringify({
             userId,
             turnName,
@@ -2054,17 +1995,56 @@ async function fetchNotifications() {
     if (!res.ok) { return; }
 
     const json = await res.json();
-    console.log(json);
     noticesJa = json.japanese;
     noticesEn = json.english;
+}
+
+async function fetchAllowedInput() {
+    if (isAllowedChecked || allowedInputFetchRunning) return;
+
+    allowedInputFetchRunning = true;
+
+    try {
+        const res = await fetch(buildSessionUrl("/allowed-input"), {
+            method: "GET",
+            headers: getClientAuthHeaders({ "Accept": "application/json" })
+        });
+
+        if (res.status === 204 || !res.ok) return;
+
+        const json = await res.json();
+        if (typeof json.input !== "string") {
+            throw new Error("Invalid allowed-input response");
+        }
+
+        const allowed = json.input.split("|");
+
+        controllerAllowed = allowed.includes(CONTROLLER_ALLOWED);
+        isAllowedChecked = true;
+
+        log("controllerAllowed = " + controllerAllowed);
+
+        if (allowedInputIntervalId) {
+            clearInterval(allowedInputIntervalId);
+            allowedInputIntervalId = null;
+        }
+
+        updateMicrophoneButtonState();
+
+    } catch (e) {
+        console.warn("[ALLOWED INPUT] fetch failed", e);
+        log("[WARN] [ALLOWED INPUT] fetch failed", e);
+    } finally {
+        allowedInputFetchRunning = false;
+    }
 }
 
 async function postJson(url, body) {
     const res = await fetch(url, {
         method: "POST",
-        headers: {
+        headers: getClientAuthHeaders({
             "Content-Type": "application/json"
-        },
+        }),
         body: JSON.stringify(body)
     });
 
@@ -2077,9 +2057,9 @@ async function postJson(url, body) {
 async function fetchJson(url) {
     const res = await fetch(url, {
         method: "GET",
-        headers: {
+        headers: getClientAuthHeaders({
             "Accept": "application/json"
-        }
+        })
     });
 
     if (res.status === 204) {
@@ -2107,21 +2087,30 @@ async function postOffer(offer) {
     await postJson(buildSessionAndUserUrl("/offer"), offer);
 }
 
-async function pollAnswerOnce() {
-    const json = await fetchJson(buildSessionUrl("/answer"));
-    if (!json) return false;
-    if (!pc) return false;
+async function pollAnswerOnce(targetPc = pc) {
+    if (!targetPc) return false;
 
-    if (pc.remoteDescription &&
-        pc.remoteDescription.type === json.type &&
-        pc.remoteDescription.sdp === json.sdp
+    const json = await fetchJson(buildSessionUrl("/answer"));
+
+    // If the PeerConnection changes while an Answer is being retrieved, discard it
+    if (!json || pc !== targetPc) return false;
+
+    if (
+        targetPc.remoteDescription &&
+        targetPc.remoteDescription.type === json.type &&
+        targetPc.remoteDescription.sdp === json.sdp
     ) {
         return true;
     }
 
-    await pc.setRemoteDescription(json);
+    await targetPc.setRemoteDescription(json);
+
+    // Do not perform subsequent processing even if the setting changes during configuration
+    if (pc !== targetPc) return false;
+
     console.log("remote answer set / updated");
     await flushPendingRemoteCandidates();
+
     return true;
 }
 
@@ -2131,14 +2120,20 @@ function startAnswerPolling() {
     }
 
     answerPollIntervalId = setInterval(async () => {
-        if (!pc) return;
+        const targetPc = pc;
+
+        if (!targetPc || answerPollingRunning) return;
+
+        answerPollingRunning = true;
 
         try {
-            const ok = await pollAnswerOnce();
+            const ok = await pollAnswerOnce(targetPc);
+
+            if (pc !== targetPc) return;
 
             if (
                 ok &&
-                pc.signalingState === "stable"
+                targetPc.signalingState === "stable"
             ) {
                 clearInterval(answerPollIntervalId);
                 answerPollIntervalId = null;
@@ -2146,6 +2141,8 @@ function startAnswerPolling() {
         } catch (e) {
             console.warn("pollAnswer failed", e);
             log("[WARN] pollAnswer failed", e);
+        } finally {
+            answerPollingRunning = false;
         }
     }, 500);
 }
@@ -2155,47 +2152,79 @@ async function postClientCandidate(candidate) {
 }
 
 async function pollHostCandidates() {
-    if (!pc) return;
+    const targetPc = pc;
+    if (!targetPc) return;
 
     try {
         const json = await fetchJson(buildSessionUrl("/host-candidate"));
+
+        // If the PeerConnection changes during a connection, discard it
+        if (pc !== targetPc) return;
+
         if (!json || !Array.isArray(json.candidates)) return;
 
         for (const c of json.candidates) {
+            if (pc !== targetPc) return;
+
             if (!c || !c.candidate) continue;
 
             const key = candidateKey(c);
             if (seenRemoteCandidates.has(key)) continue;
-            seenRemoteCandidates.add(key);
 
-            if (!pc.remoteDescription) {
+            if (!targetPc.remoteDescription) {
                 pendingRemoteCandidates.push(c);
+                seenRemoteCandidates.add(key);
+
                 console.log("Host ICE candidate queued (remoteDescription not set yet):", c);
                 continue;
             }
 
-            await pc.addIceCandidate(new RTCIceCandidate(c));
+            await targetPc.addIceCandidate(new RTCIceCandidate(c));
+
+            // Check to see if the connection has switched during the additional processing
+            if (pc !== targetPc) return;
+
+            seenRemoteCandidates.add(key);
+
             console.log("Host ICE candidate added:", c);
         }
     } catch (e) {
         console.warn("pollHostCandidates failed", e);
-        log("[WARN] pollHostCandidates failed", e)
+        log("[WARN] pollHostCandidates failed", e);
     }
 }
 
 async function flushPendingRemoteCandidates() {
-    if (!pc || !pc.remoteDescription) return;
+    if (!pc || !pc.remoteDescription || pendingCandidateFlushRunning) return;
 
-    while (pendingRemoteCandidates.length > 0) {
-        const c = pendingRemoteCandidates.shift();
-        try {
-            await pc.addIceCandidate(new RTCIceCandidate(c));
-            console.log("Queued host ICE candidate added:", c);
-            log("Queued host ICE candidate added:", c);
-        } catch (e) {
-            console.warn("failed to add queued host candidate", e, c);
-            log("[WARN] failed to add queued host candidate", e, c)
+    const targetPc = pc;
+    pendingCandidateFlushRunning = true;
+
+    try {
+        while (pendingRemoteCandidates.length > 0) {
+            const c = pendingRemoteCandidates[0];
+
+            try {
+                await targetPc.addIceCandidate(new RTCIceCandidate(c));
+
+                // Remove from the queue only if successful
+                if (pc !== targetPc) return;
+
+                pendingRemoteCandidates.shift();
+
+                console.log("Queued host candidate added:", c);
+                log("Queued host candidate added:", c);
+
+            } catch (e) {
+                console.warn("failed to add queued host candidate", e, c);
+                log("[WARN] failed to add queued host candidate", e, c);
+
+                // Keep the failed candidates and retry them during the next monitoring cycle
+                break;
+            }
         }
+    } finally {
+        pendingCandidateFlushRunning = false;
     }
 }
 
@@ -2204,8 +2233,19 @@ function startHostCandidatePolling() {
         clearInterval(hostCandidatePollIntervalId);
     }
 
-    hostCandidatePollIntervalId = setInterval(() => {
-        pollHostCandidates();
+    hostCandidatePollIntervalId = setInterval(async () => {
+        if (!pc || hostCandidatePollingRunning) return;
+
+        hostCandidatePollingRunning = true;
+
+        try {
+            await pollHostCandidates();
+        } catch (e) {
+            console.warn("host candidate polling failed", e);
+            log("[WARN] host candidate polling failed", e);
+        } finally {
+            hostCandidatePollingRunning = false;
+        }
     }, 300);
 }
 
@@ -2225,26 +2265,193 @@ async function postClientNetworkState(mode) {
     });
 }
 
+// =================================================
+// WebRTC Status Monitoring
+// =================================================
+async function monitorVideoStats(videoReceiver, abortSignal) {
+    while (!abortSignal.aborted) {
+        try {
+            await videoReceiver.getStats();
+        } catch (e) {
+            if (!abortSignal.aborted) {
+                console.error("[monitorVideoStats error]", e);
+                log("[ERR] [monitorVideoStats error]", e);
+            }
+        }
+
+        await sleep(1000);
+    }
+}
+
+function sleep(ms) {
+    return new Promise(r => setTimeout(r, ms));
+}
+
+function setStatus(state, text) {
+    const el = document.getElementById("status");
+    if (!el) return;
+
+    el.className = "";
+    el.id = "status";
+    el.classList.add(state);
+    el.textContent = text;
+}
+
+// =================================================
+// DataChannel Setup
+// =================================================
+function setupDataChannel(input, controller) {
+    inputDc = input;
+    controllerDc = controller;
+
+    inputDc.onopen = () => {
+        console.log("Input DataChannel open");
+        log("Input DataChannel open");
+    };
+
+    inputDc.onclose = () => {
+        console.log("Input DataChannel closed");
+        log("Input DataChannel closed");
+    };
+
+    inputDc.onerror = (err) => {
+        console.error("Input DataChannel error", err);
+        log("[ERR] Input DataChannel error", err);
+    };
+
+    inputDc.onmessage = async (ev) => {
+        console.log("Input DataChannel message:", ev.data);
+
+        if (typeof ev.data !== "string") { return; }
+
+        let msg;
+        try {
+            msg = JSON.parse(ev.data);
+        } catch {
+            return;
+        }
+
+        if (msg.type === "dc_ping") {
+            if (inputDc?.readyState === "open") {
+                dcLastPingAt = Date.now();
+                inputDc.send(JSON.stringify({
+                    type: "dc_pong",
+                    t: dcLastPingAt - msg.t,
+                    receivedAt: Date.now()
+                }));
+            }
+            return;
+        }
+
+        if (msg.type === "dc_pong") {
+            dcLastPongAt = Date.now();
+            console.log("[dc.keepalive] pong", {
+                rtt: dcLastPongAt - msg.t,
+                dcBufferedAmount: inputDc.bufferedAmount,
+            });
+            return;
+        }
+
+        if (msg.type == "config") {
+            resetAutoAdjustVariables();
+            currentOriginalAverageBitrate = msg.bps;
+            currentOriginalFps = msg.fps;
+            configChangedAt = nowMs();
+        }
+    };
+
+    controllerDc.onopen = () => {
+        console.log("Controller DataChannel open");
+        log("Controller DataChannel open");
+        controllerActivated = true;
+        startGamepadLoop();
+    };
+
+    controllerDc.onclose = () => {
+        console.log("Controller DataChannel close");
+        log("Controller DataChannel close");
+        controllerActivated = false;
+    }
+
+    controllerDc.onerror = (err) => {
+        console.error("Controller DataChannel error", err);
+        log("[ERR] Controller DataChannel error", err);
+    }
+
+    controllerDc.onmessage = async (ev) => {
+        console.log("Controller DataChannel message:", ev.data);
+
+        if (typeof ev.data !== "string") { return; }
+
+        let msg;
+        try {
+            msg = JSON.parse(ev.data);
+        } catch {
+            return;
+        }
+
+        if (msg.type === "dc_ping") {
+            if (controllerDc?.readyState === "open") {
+                controllerDcLastPingAt = Date.now();
+                controllerDc.send(JSON.stringify({
+                    type: "dc_pong",
+                    t: controllerDcLastPingAt - msg.t,
+                    receivedAt: Date.now()
+                }));
+            }
+            return;
+        }
+
+        if (msg.type === "dc_pong") {
+            controllerDcLastPongAt = Date.now();
+            console.log("[dc.keepalive] pong", {
+                rtt: controllerDcLastPongAt - msg.t,
+                dcBufferedAmount: controllerDc.bufferedAmount,
+            });
+            return;
+        }
+
+        if (msg.type === "rumble") {
+            console.log("[RUMBLE] received from host", msg);
+            await handleRumbleMessage(msg);
+            return;
+        }
+    }
+}
+
+// =================================================
+// Connection Process
+// =================================================
 async function connect() {
     cleanupPeerConnection();
+
+    reconnecting = false;
+    isAllowedChecked = false;
+    connectionStartReported = false;
+
+    if (sessionEnded) {
+        clientToken = null;
+        sessionEnded = false;
+    }
 
     sessionId = getOrCreateSessionId();
     log("SESSION ID:", sessionId);
 
+    await createClientSession();
+    await fetchSessionStart();
+
     setStatus("connecting", locale.preparingConnection);
     currentStatus = status.preparingConnection;
 
-    await fetchSessionStart();
-
     const config = await fetchWebRtcConfig();
-    log("ICE CONFIG:", config);
+    log("ICE CONFIG:", {
+        iceServerCount: config.iceServers?.length ?? 0,
+        iceTransportPolicy: ICE_MODE
+    });
 
     pc = new RTCPeerConnection(buildRtcConfig(config));
 
     if (audioEl) {
-        audioOn.disabled = true;
-        audioOff.disabled = true;
-
         audioEl.srcObject = remoteAudioStream;
         audioEl.muted = true;
         audioEl.volume = 1.0;
@@ -2262,10 +2469,10 @@ async function connect() {
             if (event.receiver) {
                 try {
                     if ("playoutDelayHint" in event.receiver) {
-                        event.receiver.playoutDelayHint = 0.00;
+                        event.receiver.playoutDelayHint = 0.02;
                     }
                     if ("jitterBufferTarget" in event.receiver) {
-                        event.receiver.jitterBufferTarget = 0.00;
+                        event.receiver.jitterBufferTarget = 0;
                     }
                 } catch (e) {
                     console.warn("video receiver tuning failed", e);
@@ -2363,14 +2570,21 @@ async function connect() {
         }
 
         if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
-            audioOn.disabled = false;
-            audioOff.disabled = false;
-
-            await fetchConnectionStart();
-
             setStatus("connected", locale.connected);
             currentStatus = status.connected;
             clearTimeout(sessionTimeoutMessage);
+
+            if (!connectionStartReported) {
+                connectionStartReported = true;
+
+                try {
+                    await fetchConnectionStart();
+                } catch (e) {
+                    connectionStartReported = false;
+                    console.warn("failed to report connection start", e);
+                    log("[WARN] failed to report connection start", e);
+                }
+            }
 
             if (!rtcSummaryIntervalId) {
                 rtcSummaryIntervalId = setInterval(() => {
@@ -2379,9 +2593,28 @@ async function connect() {
             }
 
             if (!measureQualityIntervalId) {
-                measureQualityIntervalId = setInterval(() => {
-                    measureQualityOfRtc(pc).catch(console.error);
+                measureQualityIntervalId = setInterval(async () => {
+                    const targetPc = pc;
+
+                    if (!targetPc || measureQualityRunning) return;
+
+                    measureQualityRunning = true;
+
+                    try {
+                        await measureQualityOfRtc(targetPc);
+                    } catch (e) {
+                        console.error("[QUALITY MONITOR] failed", e);
+                        log("[ERR] [QUALITY MONITOR] failed", e);
+                    } finally {
+                        measureQualityRunning = false;
+                    }
                 }, MEASURE_MS);
+            }
+
+            if (!isAllowedChecked && !allowedInputIntervalId) {
+                allowedInputIntervalId = setInterval(async () => {
+                    await fetchAllowedInput();
+                }, 1000);
             }
 
             await logSelectedCandidatePair(pc);
@@ -2390,23 +2623,11 @@ async function connect() {
         if (pc.iceConnectionState === "disconnected") {
             setStatus("disconnected", locale.disconnected);
             currentStatus = status.disconnected;
-
-            if (!sessionEnded) {
-                await fetchTurnEnd(lastTurnServer, false, true);
-                await fetchSessionEnd();
-                sessionEnded = true;
-            }
         }
 
         if (pc.iceConnectionState === "failed") {
             setStatus("failed", locale.connectionFailure);
             currentStatus = status.connectionFailure;
-
-            if (!sessionEnded) {
-                await fetchTurnEnd(lastTurnServer, false, true);
-                await fetchSessionEnd();
-                sessionEnded = true;
-            }
         }
     };
 
@@ -2426,17 +2647,35 @@ async function connect() {
             if (pc.connectionState === "disconnected") {
                 if (disconnectedTimer) return;
 
+                const disconnectedPc = pc;
+
                 disconnectedTimer = setTimeout(() => {
-                    if (pc.connectionState === "disconnected") {
-                        handleDataChannelDead("pc disconnected timeout");
+                    disconnectedTimer = null;
+
+                    if (pc !== disconnectedPc || disconnectedPc.connectionState !== "disconnected") {
+                        return;
                     }
+
+                    requestSessionEnd();
+                    handleDataChannelDead("pc disconnected timeout");
                 }, 15000);
+
+                controllerActivated = false;
 
                 return;
             }
 
             if (pc.connectionState === "failed") {
+                if (disconnectedTimer) {
+                    clearTimeout(disconnectedTimer);
+                    disconnectedTimer = null;
+                }
+
+                requestSessionEnd();
+                
                 handleDataChannelDead("pc failed");
+                
+                controllerActivated = false;
             }
         }
     };
@@ -2499,7 +2738,7 @@ async function maybeRestartIceByRtt(selectedPair) {
 
     const stats = await pc.getStats();
 
-    if (await isRelayConnection(stats, selectedPair)) {
+    if (getRelayCandidate(stats, selectedPair) !== null) {
         return;
     }
 
@@ -2538,7 +2777,7 @@ async function maybeRestartIceByRtt(selectedPair) {
 }
 
 // =================================================
-// Relay/Direct処理
+// Relay/Direct Process
 // =================================================
 function urlsOf(server) {
     return Array.isArray(server.urls) ? server.urls : [server.urls];
@@ -2581,21 +2820,26 @@ function buildRtcConfig(config) {
 }
 
 async function isRelayConnection(stats, selectedPair) {
-    const local = stats.get(selectedPair.localCandidateId);
-    const remote = stats.get(selectedPair.remoteCandidateId);
-
-    const isRelay = local?.candidateType === "relay" || remote?.candidateType == "relay"
+    const relayCandidate = getRelayCandidate(stats, selectedPair);
+    const isRelay = relayCandidate !== null;
 
     if (isRelay) {
-        const nextTurnServer = local.url.split(":")[1];
+        const nextTurnServer = relayCandidate.url?.split(":")[1];
+
+        if (!nextTurnServer) {
+            console.warn("[TURN] relay candidate URL is unavailable", relayCandidate);
+            return true;
+        }
+
         const lastTurn = lastTurnServer;
         if (lastTurn !== "") {
             if (nextTurnServer !== lastTurn) {
-                await fetchTurnEnd(false, false);
+                await fetchTurnEnd(lastTurn, false, false);
             } else {
                 return isRelay;
             }
         }
+
         lastTurnServer = nextTurnServer;
         await fetchTurnStart(nextTurnServer);
     } else {
@@ -2618,7 +2862,9 @@ function startRelayMonitoring() {
     }
 
     relayMonitorIntervalId = setInterval(async () => {
-        if (!pc) return;
+        if (!pc || relayMonitorRunning) return;
+
+        relayMonitorRunning = true;
 
         try {
             const stats = await pc.getStats(null);
@@ -2636,41 +2882,42 @@ function startRelayMonitoring() {
             const mode = relay ? "relay" : "direct";
 
             if (relay) {
-                if (candidateTypeMessenger) {
+                if (candidateTypeMessenger && limitation) {
                     candidateTypeMessenger.textContent = "🟡 TURN Relay";
-                }
-
-                if (limitation) {
                     limitation.textContent = "720p30 limited";
+
                 }
             } else {
-                if (candidateTypeMessenger) {
+                if (candidateTypeMessenger && limitation) {
                     candidateTypeMessenger.textContent = "🟢 Direct P2P";
-                }
-
-                if (limitation) {
                     limitation.textContent = "";
                 }
             }
 
             if (lastPostedNetworkMode !== mode) {
-                lastPostedNetworkMode = mode;
-
                 await postClientNetworkState(mode);
 
+                lastPostedNetworkMode = mode;
+
                 console.log("[CLIENT NETWORK STATE] posted:", mode);
+                log("[CLIENT NETWORK STATE] posted:", mode);
             }
         } catch (e) {
             console.warn("relay monitoring failed", e);
             log("[WARN] relay monitoring failed", e);
+        } finally {
+            relayMonitorRunning = false;
         }
     }, 1000);
 }
 
 // =================================================
-// P2Pクリーン
+// Clean P2P
 // =================================================
 function cleanupPeerConnection() {
+    clearTimeout(disconnectedTimer);
+    disconnectedTimer = null;
+
     if (statsIntervalId) {
         clearInterval(statsIntervalId);
         statsIntervalId = null;
@@ -2679,6 +2926,11 @@ function cleanupPeerConnection() {
     if (rtcSummaryIntervalId) {
         clearInterval(rtcSummaryIntervalId);
         rtcSummaryIntervalId = null;
+    }
+
+    if (measureQualityIntervalId) {
+        clearInterval(measureQualityIntervalId);
+        measureQualityIntervalId = null;
     }
 
     if (videoWatchdogIntervalId) {
@@ -2709,6 +2961,11 @@ function cleanupPeerConnection() {
     if (relayMonitorIntervalId) {
         clearInterval(relayMonitorIntervalId);
         relayMonitorIntervalId = null;
+    }
+
+    if (allowedInputIntervalId) {
+        clearInterval(allowedInputIntervalId);
+        allowedInputIntervalId = null;
     }
 
     seenRemoteCandidates.clear();
@@ -2768,7 +3025,7 @@ function cleanupPeerConnection() {
 }
 
 // =================================================
-// フルスクリーン
+// FullScreen
 // =================================================
 async function toggleFullscreen() {
     const player = document.getElementById("player") || canvasEl;
@@ -2786,7 +3043,7 @@ async function toggleFullscreen() {
 }
 
 // =================================================
-// フレーム処理
+// Frame Process
 // =================================================
 function closeFrameSafe(frame) {
     if (!frame) return;
@@ -2804,7 +3061,7 @@ function replaceLatestFrame(frame) {
 }
 
 // =================================================
-// 映像トラック処理
+// Video Track Process
 // =================================================
 async function startVideoTrackProcessor(track) {
     stopVideoTrackProcessor();
@@ -2833,9 +3090,13 @@ async function startVideoTrackProcessor(track) {
         streamSource = null;
     }
 
-    processorAbort = { aborted: false };
+    const abortState = { aborted: false };
+    processorAbort = abortState;
+
     videoProcessor = new MediaStreamTrackProcessor({ track });
-    videoReader = videoProcessor.readable.getReader();
+
+    const reader = videoProcessor.readable.getReader();
+    videoReader = reader;
 
     firstVideoFrameArrived = false;
     lastFrameArrivedAt = 0;
@@ -2845,14 +3106,19 @@ async function startVideoTrackProcessor(track) {
     lateDroppedFrames = 0;
 
     console.log("[VIDEO] startVideoTrackProcessor");
-    log("[VIDEO] startVideoTrackProcessor");
 
     startRenderLoop();
 
     (async () => {
         try {
-            while (!processorAbort.aborted) {
-                const { value: frame, done } = await videoReader.read();
+            while (!abortState.aborted) {
+                const { value: frame, done } = await reader.read();
+
+                if (abortState.aborted) {
+                    closeFrameSafe(frame);
+                    break;
+                }
+
                 if (done || !frame) break;
 
                 receivedFrames++;
@@ -2862,7 +3128,7 @@ async function startVideoTrackProcessor(track) {
                 replaceLatestFrame(frame);
             }
         } catch (e) {
-            if (!processorAbort?.aborted) {
+            if (!abortState.aborted) {
                 console.error("videoReader.read failed", e);
                 log("[ERR] videoReader.read failed", e);
                 sendForceKeyframe("video_reader_error");
@@ -2890,7 +3156,11 @@ function stopVideoTrackProcessor() {
     }
 
     videoProcessor = null;
-    renderLoopActive = false;
+
+    if (renderLoopState) {
+        renderLoopState.active = false;
+        renderLoopState = null;
+    }
 
     closeFrameSafe(latestFrame);
     latestFrame = null;
@@ -2925,16 +3195,19 @@ function drawVideoFrame(frame) {
 }
 
 function startRenderLoop() {
-    if (renderLoopActive) return;
-    renderLoopActive = true;
+    if (renderLoopState?.active) return;
+
+    const loopState = { active: true };
+    renderLoopState = loopState;
 
     const loop = async () => {
-        while (renderLoopActive) {
+        while (loopState.active) {
             if (latestFrame) {
                 const frame = latestFrame;
                 latestFrame = null;
 
                 const age = nowMs() - lastFrameArrivedAt;
+
                 if (age > MAX_FRAME_AGE_MS) {
                     lateDroppedFrames++;
                     closeFrameSafe(frame);
@@ -2951,7 +3224,12 @@ function startRenderLoop() {
     };
 
     loop().catch((e) => {
-        renderLoopActive = false;
+        // Don't let an error in an old loop stop a new loop
+        if (renderLoopState !== loopState) return;
+
+        loopState.active = false;
+        renderLoopState = null;
+
         console.error("[VIDEO] render loop failed", e);
         log("[ERR] [VIDEO] render loop failed", e);
         sendForceKeyframe("render_loop_error");
@@ -2982,127 +3260,136 @@ function startVideoWatchdog() {
     }
 
     videoWatchdogIntervalId = setInterval(async () => {
-        if (!pc) return;
+        if (!pc || videoWatchdogRunning) return;
         if (pc.connectionState !== "connected" && pc.connectionState !== "connecting") return;
 
-        const now = nowMs();
+        videoWatchdogRunning = true;
 
-        if (!firstVideoFrameArrived) {
-            if (now - lastForceKeyframeAt > FORCE_KEYFRAME_COOLDOWN_MS) {
-                lastForceKeyframeAt = now;
-                sendForceKeyframe("waiting_first_frame");
+        try {
+            const now = nowMs();
+
+            if (!firstVideoFrameArrived) {
+                if (now - lastForceKeyframeAt > FORCE_KEYFRAME_COOLDOWN_MS) {
+                    lastForceKeyframeAt = now;
+                    sendForceKeyframe("waiting_first_frame");
+                }
+                return;
             }
-            return;
+
+            const stats = await getInboundVideoStats();
+            if (!stats) return;
+
+            const framesDecoded = stats.framesDecoded ?? 0;
+            const bytesReceived = stats.bytesReceived ?? 0;
+            const packetsReceived = stats.packetsReceived ?? 0;
+            const freezeCount = stats.freezeCount ?? 0;
+            const totalFreezesDuration = stats.totalFreezesDuration ?? 0;
+
+            const age = now - lastFrameArrivedAt;
+
+            const framesNotMoving = framesDecoded <= lastVideoStats.framesDecoded;
+
+            const bytesNotMoving = bytesReceived <= lastVideoStats.bytesReceived;
+
+            const packetsNotMoving = packetsReceived <= lastVideoStats.packetsReceived;
+
+            const freezeIncreased = 
+                freezeCount > lastVideoStats.freezeCount ||
+                totalFreezesDuration > lastVideoStats.totalFreezesDuration;
+            
+            const reallyStalled = 
+                age > VIDEO_STALL_MS &&
+                framesNotMoving &&
+                bytesNotMoving &&
+                packetsNotMoving;
+
+            const reallyPlaybackDelay = 
+                age > CORRECT_PLAYBACK_DELAY_MS &&
+                framesNotMoving &&
+                bytesNotMoving &&
+                packetsNotMoving;
+            
+            const browserDetectedFreeze =
+                age > VIDEO_STALL_MS &&
+                freezeIncreased &&
+                framesNotMoving;
+            
+            const browserDetectedSoftFreeze =
+                age > CORRECT_PLAYBACK_DELAY_MS &&
+                freezeIncreased &&
+                framesNotMoving;
+
+            if (
+                (reallyStalled || browserDetectedFreeze) &&
+                now - lastForceKeyframeAt > FORCE_KEYFRAME_COOLDOWN_MS
+            ) {
+                console.warn("[VIDEO WATCHDOG] stall detected", {
+                    age: Math.floor(age),
+                    framesDecoded,
+                    bytesReceived,
+                    packetsReceived,
+                    freezeCount,
+                    totalFreezesDuration,
+                    reallyStalled,
+                    browserDetectedFreeze
+                });
+                
+                log("[WARN] [VIDEO WATCHDOG] stall detected", {
+                    age: Math.floor(age),
+                    framesDecoded,
+                    bytesReceived,
+                    packetsReceived,
+                    freezeCount,
+                    totalFreezesDuration,
+                    reallyStalled,
+                    browserDetectedFreeze
+                });
+
+                lastForceKeyframeAt = now;
+                sendForceKeyframe("video_stall");
+            } else if (
+                (reallyPlaybackDelay || browserDetectedSoftFreeze) &&
+                now - lastForceKeyframeAt > FORCE_KEYFRAME_COOLDOWN_MS
+            ) {
+                console.warn("[VIDEO WATCHDOG] playback delay detected", {
+                    age: Math.floor(age),
+                    framesDecoded,
+                    bytesReceived,
+                    packetsReceived,
+                    freezeCount,
+                    totalFreezesDuration,
+                    reallyStalled,
+                    browserDetectedFreeze
+                });
+
+                log("[WARN] [VIDEO WATCHDOG] playback delay detected", {
+                    age: Math.floor(age),
+                    framesDecoded,
+                    bytesReceived,
+                    packetsReceived,
+                    freezeCount,
+                    totalFreezesDuration,
+                    reallyStalled,
+                    browserDetectedFreeze
+                });
+
+                correctPlaybackDelay(firstVideoFrameArrived ? Math.floor(nowMs() - lastFrameArrivedAt) : null)
+            }
+
+            lastVideoStats = {
+                checkedAt: now,
+                framesDecoded,
+                bytesReceived,
+                packetsReceived,
+                freezeCount,
+                totalFreezesDuration
+            };
+        } catch (e) {
+            console.warn("[VIDEO WATCHDOG] monitoring failed", e);
+            log("[WARN] [VIDEO WATCHDOG] monitoring failed", e);
+        } finally {
+            videoWatchdogRunning = false;
         }
-
-        const stats = await getInboundVideoStats();
-        if (!stats) return;
-
-        const framesDecoded = stats.framesDecoded ?? 0;
-        const bytesReceived = stats.bytesReceived ?? 0;
-        const packetsReceived = stats.packetsReceived ?? 0;
-        const freezeCount = stats.freezeCount ?? 0;
-        const totalFreezesDuration = stats.totalFreezesDuration ?? 0;
-
-        const age = now - lastFrameArrivedAt;
-
-        const framesNotMoving = framesDecoded <= lastVideoStats.framesDecoded;
-
-        const bytesNotMoving = bytesReceived <= lastVideoStats.bytesReceived;
-
-        const packetsNotMoving = packetsReceived <= lastVideoStats.packetsReceived;
-
-        const freezeIncreased = 
-            freezeCount > lastVideoStats.freezeCount ||
-            totalFreezesDuration > lastVideoStats.totalFreezesDuration;
-        
-        const reallyStalled = 
-            age > VIDEO_STALL_MS &&
-            framesNotMoving &&
-            bytesNotMoving &&
-            packetsNotMoving;
-        
-        const reallyPlaybackDelay = 
-            age > CORRECT_PLAYBACK_DELAY_MS &&
-            framesNotMoving &&
-            bytesNotMoving &&
-            packetsNotMoving;
-        
-        const browserDetectedFreeze =
-            age > VIDEO_STALL_MS &&
-            freezeIncreased &&
-            framesNotMoving;
-        
-        const browserDetectedSoftFreeze =
-            age > CORRECT_PLAYBACK_DELAY_MS &&
-            freezeIncreased &&
-            framesNotMoving;
-        
-        if (
-            (reallyStalled || browserDetectedFreeze) &&
-            now- lastForceKeyframeAt > FORCE_KEYFRAME_COOLDOWN_MS
-        ) {
-            console.warn("[WARN] [VIDEO WATCHDOG] stall detected", {
-                age: Math.floor(age),
-                framesDecoded,
-                bytesReceived,
-                packetsReceived,
-                freezeCount,
-                totalFreezesDuration,
-                reallyStalled,
-                browserDetectedFreeze
-            });
-
-            log("[WARN] [VIDEO WATCHDOG] stall detected", {
-                age: Math.floor(age),
-                framesDecoded,
-                bytesReceived,
-                packetsReceived,
-                freezeCount,
-                totalFreezesDuration,
-                reallyStalled,
-                browserDetectedFreeze
-            });
-
-            lastForceKeyframeAt = now;
-            sendForceKeyframe("video_stall");
-        } else if (
-            (reallyPlaybackDelay || browserDetectedSoftFreeze) &&
-            now- lastForceKeyframeAt > FORCE_KEYFRAME_COOLDOWN_MS
-        ) {
-            console.warn("[VIDEO WATCHDOG] playback delay detected", {
-                age: Math.floor(age),
-                framesDecoded,
-                bytesReceived,
-                packetsReceived,
-                freezeCount,
-                totalFreezesDuration,
-                reallyStalled,
-                browserDetectedFreeze
-            });
-
-            log("[WARN] [VIDEO WATCHDOG] playback delay detected", {
-                age: Math.floor(age),
-                framesDecoded,
-                bytesReceived,
-                packetsReceived,
-                freezeCount,
-                totalFreezesDuration,
-                reallyStalled,
-                browserDetectedFreeze
-            });
-
-            correctPlaybackDelay(firstVideoFrameArrived ? Math.floor(nowMs() - lastFrameArrivedAt) : null)
-        }
-
-        lastVideoStats = {
-            checkedAt: now,
-            framesDecoded,
-            bytesReceived,
-            packetsReceived,
-            freezeCount,
-            totalFreezesDuration
-        };
     }, VIDEO_WATCHDOG_INTERVAL_MS);
 }
 
@@ -3148,7 +3435,9 @@ function startStatsMonitor() {
     }
 
     statsIntervalId = setInterval(async () => {
-        if (!pc) return;
+        if (!pc || statsMonitorRunning) return;
+
+        statsMonitorRunning = true;
 
         try {
             const stats = await pc.getStats();
@@ -3175,23 +3464,23 @@ function startStatsMonitor() {
             if (localCandidateId) localCandidate = stats.get(localCandidateId);
             if (remoteCandidateId) remoteCandidate = stats.get(remoteCandidateId);
 
-            stats.forEach(async (report) => {
+            for (const report of stats.values()) {
                 if (report.type === "inbound-rtp" && report.kind === "video") {
                     const bitrateBps = estimateVideoBitrateBps(report);
                     const isRelay = selectedCandidatePair
-                        ? await isRelayConnection(stats, selectedCandidatePair)
+                        ? getRelayCandidate(stats, selectedCandidatePair) !== null
                         : false;
-                    
+
                     if (checkCapViolation(report, bitrateBps, isRelay)) {
                         capViolationCount++;
-                        if (capViolationCount > COUNT_LIMIT_OF_CAP_VIOLATION) {
-                            disconnectForCapViolation(report, bitrateBps);
-                            await fetchTurnEnd(lastTurnServer, true, false);
+
+                        if (capViolationCount >= COUNT_LIMIT_OF_CAP_VIOLATION) {
+                            await disconnectForCapViolation(report, bitrateBps);
                         }
+                    } else {
+                        capViolationCount = 0;
                     }
                     
-                    capViolationCount = 0;
-
                     console.log("[video stats]", {
                         packetsReceived: report.packetsReceived,
                         bytesReceived: report.bytesReceived,
@@ -3216,9 +3505,7 @@ function startStatsMonitor() {
                         processorDroppedFrames: droppedFrames,
                         processorRenderedFrames: renderedFrames,
                         processorLateDroppedFrames: lateDroppedFrames,
-                        latestFrameAgeMs: firstVideoFrameArrived ? Math.floor(nowMs() - lastFrameArrivedAt) : null,
-                        jitterBufferDelay: stats.jitterBufferDelay,
-                        jitterBufferEmittedCount: stats.jitterBufferEmittedCount
+                        latestFrameAgeMs: firstVideoFrameArrived ? Math.floor(nowMs() - lastFrameArrivedAt) : null
                     });
                 }
 
@@ -3231,7 +3518,7 @@ function startStatsMonitor() {
                         packetsLost: report.packetsLost
                     });
                 }
-            });
+            };
 
             if (selectedCandidatePair) {
                 await maybeRestartIceByRtt(selectedCandidatePair);
@@ -3254,12 +3541,97 @@ function startStatsMonitor() {
         } catch (e) {
             console.error("getStats failed", e);
             log("[ERR] getStats failed", e);
+        } finally {
+            statsMonitorRunning = false;
         }
     }, 2000);
 }
 
 // =================================================
-// 多言語対応
+// ICE Candidates
+// =================================================
+async function logSelectedCandidatePair(pc) {
+    const stats = await pc.getStats();
+
+    let selectedPair = null;
+    let localCandidate = null;
+    let remoteCandidate = null;
+
+    stats.forEach(report => {
+        if (report.type === "candidate-pair" && report.state === "succeeded" && report.nominated) {
+            selectedPair = report;
+        }
+    });
+
+    if (!selectedPair) {
+        stats.forEach(report => {
+            if (report.type === "transport" && report.selectedCandidatePairId) {
+                selectedPair = stats.get(report.selectedCandidatePairId);
+            }
+        });
+    }
+
+    if (selectedPair) {
+        if (selectedPair.localCandidateId) {
+            localCandidate = stats.get(selectedPair.localCandidateId);
+        }
+        if (selectedPair.remoteCandidateId) {
+            remoteCandidate = stats.get(selectedPair.remoteCandidateId);
+        }
+
+        console.log("=== SELECTED CANDIDATE PAIR ===");
+        console.log("pair:", selectedPair);
+        console.log("local:", localCandidate);
+        console.log("remote:", remoteCandidate);
+
+        console.log("summary:", {
+            state: selectedPair.state,
+            nominated: selectedPair.nominated,
+            currentRoundTripTime: selectedPair.currentRoundTripTime,
+            availableOutgoingBitrate: selectedPair.availableOutgoingBitrate,
+            availableIncomingBitrate: selectedPair.availableIncomingBitrate,
+            localCandidateType: localCandidate?.candidateType,
+            localProtocol: localCandidate?.protocol,
+            remoteCandidateType: remoteCandidate?.candidateType,
+            remoteProtocol: remoteCandidate?.protocol,
+            localAddress: localCandidate?.address,
+            remoteAddress: remoteCandidate?.address
+        });
+    } else {
+        console.log("selected candidate pair not found");
+    }
+}
+
+// =================================================
+// DataChannel Post-processing
+// =================================================
+function handleDataChannelDead(reason) {
+    if (reconnecting) return;
+    reconnecting = true;
+
+    console.warn("[dc.dead]", reason);
+    log("[WARN] [dc.dead]", reason);
+
+    disableMicrophone();
+
+    try {
+        if (inputDc && inputDc.readyState !== "closed") {
+            inputDc.close();
+        }
+        if (controllerDc && controllerDc.readyState !== "closed") {
+            controllerDc.close();
+        }
+    } catch {}
+
+    try {
+        if (pc && pc.signalingState !== "closed") {
+            pc.close();
+        }
+    } catch {}
+}
+
+// =================================================
+// Multilingual Support
 // =================================================
 const locales = [
     { name: "日本語", value: "ja-JP"},
@@ -3360,7 +3732,7 @@ function loadLanguage() {
 }
 
 // =================================================
-// ログ保存
+// Log Storage
 // =================================================
 function downloadLogToFile() {
     const log = document.getElementById("log").textContent;
@@ -3385,39 +3757,81 @@ function downloadLogToFile() {
 window.downloadLogToFile = downloadLogToFile;
 
 // =================================================
-// スリープ機能ロック
+// Wake Lock
 // =================================================
 let wakeLock = null;
 
-if (navigator.userAgent.match(/(iPhone|iPad|iPod|Android)/i)) {
-    // mobile
-    document.addEventListener("visibilitychange", async () => {
-        if (document.visibilityState === "visible") {
-            setTimeout(startWakeLock, 100);
-        }
+document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+        startWakeLock();
+    } else {
+        releaseWakeLock();
+    }
+});
 
-        if (document.visibilityState === "hidden") {
-            setTimeout(releaseWakeLock, 100);
-        }
-    });
-} else {
-    window.addEventListener("focus", () => {
-        setTimeout(startWakeLock, 100);
-    });
-    window.addEventListener("blur", async () => {
-        setTimeout(releaseWakeLock, 100);
-    });
-}
+// デスクトップでウィンドウにフォーカスが戻った場合にも再取得
+window.addEventListener("focus", () => {
+    if (document.visibilityState === "visible") {
+        startWakeLock();
+    }
+});
 
 async function startWakeLock() {
-    log("Start ScreenWakeLock");
-    wakeLock = await navigator.wakeLock.request("screen");
+    // Environments Not Compatible with the API
+    if (!("wakeLock" in navigator)) return;
+
+    // If the page isn't displayed, don't retrieve it.
+    if (document.visibilityState !== "visible") return;
+
+    // If you've already obtained it, do nothing.
+    if (wakeLock && !wakeLock.released) return;
+
+    try {
+        const sentinel = await navigator.wakeLock.request("screen");
+
+        // If the page disappears during the retrieval process
+        if (document.visibilityState !== "visible") {
+            await sentinel.release();
+            return;
+        }
+
+        wakeLock = sentinel;
+
+        // If the Wake Lock is released by the browser
+        sentinel.addEventListener("release", () => {
+            if (wakeLock === sentinel) {
+                wakeLock = null;
+                log("End ScreenWakeLock");
+            }
+        });
+
+    } catch (error) {
+        // This can happen normally, such as when a page is hidden.
+        if (error.name === "NotAllowedError") {
+            return;
+        }
+
+        console.error("Failed to acquire WakeLock:", error);
+    }
 }
 
 async function releaseWakeLock() {
-    if (wakeLock == null) return;
-    log("End ScreenWakeLock");
-    await wakeLock.release();
+    if (wakeLock === null) return;
+
+    const sentinel = wakeLock;
+    wakeLock = null;
+
+    try {
+        await sentinel.release();
+    } catch (error) {
+        console.error("Failed to release WakeLock:", error);
+    }
 }
+
+// ===========================
+// Launch Client Process
+// ===========================
+document.getElementById("copySessionIdBtn")?.addEventListener("click", copySessionId);
+document.getElementById("save-log")?.addEventListener("click", downloadLogToFile);
 
 load();

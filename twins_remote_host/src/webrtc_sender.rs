@@ -1,47 +1,92 @@
 use anyhow::{anyhow, Result};
 use std::collections::HashSet;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-use std::env;
+use std::{env, u8};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU8, Ordering},
+    Arc, Mutex
+};
+use std::time::Instant;
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
-use hmac::{Hmac, KeyInit, Mac};
 use reqwest::{Client, StatusCode};
-use serde::Deserialize;
-use sha1::Sha1;
-use tokio::sync::Mutex;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 use tokio::time::{sleep, Duration};
 
-use webrtc::api::interceptor_registry::register_default_interceptors;
-use webrtc::api::media_engine::MediaEngine;
-use webrtc::api::APIBuilder;
-use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
-use webrtc::ice_transport::ice_server::RTCIceServer;
-use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
-use webrtc::interceptor::registry::Registry;
-use webrtc::peer_connection::configuration::RTCConfiguration;
-use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
-use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
-use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
+use rtc::media::Sample;
+use rtc::media_stream::MediaStreamTrack;
+use rtc::rtp_transceiver::rtp_sender::{
+    RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind
+};
 
-use crate::env::IceConfig;
+use webrtc::data_channel::DataChannel;
+use webrtc::rtp_transceiver::RtpSender;
+use webrtc::peer_connection::{
+    register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder,
+    PeerConnectionEventHandler, Registry, RTCConfigurationBuilder, RTCIceConnectionState,
+    RTCIceServer, RTCIceTransportPolicy, RTCPeerConnectionIceEvent, RTCSessionDescription,
+    RTCIceCandidateInit, RTCIceGatheringState, RTCPeerConnectionState, RTCSignalingState
+};
+use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 
-type HmacSha1 = Hmac<Sha1>;
+use crate::env::{IceConfig, validate_signal_base_url};
+use crate::consts::{
+    SIGNAL_BASE_URL_STR,
+    SESSION_ID_LEN, HOST_JOIN_SECRET_LEN,
+    HOST_TOKEN_LEN_MIN, HOST_TOKEN_LEN_MAX,
+    CONTENT_TYPE_LABEL, CONTENT_TYPE_APPLICATION_JSON,
+    VIDEO_SSRC, AUDIO_SSRC,
+    VIDEO_MIME_TYPE, VIDEO_CLOCK_RATE, VIDEO_CHANNELS, VIDEO_SDP_FMTP_LINE, VIDEO_STREAM_ID, VIDEO_TRACK_ID, VIDEO_LABEL,
+    AUDIO_MIME_TYPE, AUDIO_CLOCK_RATE, AUDIO_CHANNELS, AUDIO_SDP_FMTP_LINE, AUDIO_STREAM_ID, AUDIO_TRACK_ID, AUDIO_LABEL,
+    COMMAND_HELPER
+};
+
+#[derive(Debug, Clone, Default)]
+pub struct WebRtcPeerState {
+    pub connection: String,
+    pub ice_connection: String,
+    pub ice_gathering: String,
+    pub signaling: String
+}
 
 #[derive(Clone)]
 pub struct WebRtcSender {
     pub video_track: Arc<TrackLocalStaticSample>,
     pub audio_track: Arc<TrackLocalStaticSample>,
-    pub peer: Arc<webrtc::peer_connection::RTCPeerConnection>,
+    pub peer: Arc<dyn PeerConnection>,
+    pub peer_state: Arc<Mutex<WebRtcPeerState>>,
+    video_sender: Arc<dyn RtpSender>,
+    audio_sender: Arc<dyn RtpSender>,
+    video_payload_type: Arc<AtomicU8>,
+    audio_payload_type: Arc<AtomicU8>,
     signal_base_url: String,
     session_id: String,
+    auth_token: String,
     http: Client
 }
 
 #[derive(Debug, Deserialize)]
 struct CandidatePollResponse {
     candidates: Vec<RTCIceCandidateInit>
+}
+
+#[derive(Debug, Serialize)]
+struct JoinSessionRequest<'a> {
+    #[serde(rename = "sessionId")]
+    session_id: &'a str,
+    #[serde(rename = "hostJoinSecret")]
+    host_join_secret: &'a str
+}
+
+#[derive(Debug, Deserialize)]
+struct JoinSessionResponse {
+    #[serde(rename = "hostToken")]
+    host_token: String
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AllowedInput {
+    pub input: String
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -89,29 +134,6 @@ pub struct StreamCap {
     pub disable_badapt: bool
 }
 
-fn current_unix_time() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock error")
-        .as_secs()
-}
-
-fn create_turn_credentials(
-    secret: &str,
-    ttl_seconds: u64,
-    user_id: &str,
-) -> anyhow::Result<(String, String)> {
-    let expiry = current_unix_time() + ttl_seconds;
-    let username = format!("{}:{}", expiry, user_id);
-
-    let mut mac = HmacSha1::new_from_slice(secret.as_bytes())?;
-    mac.update(username.as_bytes());
-    let result = mac.finalize().into_bytes();
-    let credential = STANDARD.encode(result);
-
-    Ok((username, credential))
-}
-
 fn with_session_id(base: &str, path: &str, session_id: &str) -> String {
     format!(
         "{}/{}?sessionId={}",
@@ -131,152 +153,346 @@ fn candidate_dedup_key(c: &RTCIceCandidateInit) -> String {
     )
 }
 
+#[derive(Clone)]
+struct HostPeerHandler {
+    signal_post_url: String,
+    auth_token: String,
+    http: Client,
+    data_channel_tx: mpsc::Sender<Arc<dyn DataChannel>>,
+    ice_connected: Arc<AtomicBool>,
+    peer_state: Arc<Mutex<WebRtcPeerState>>
+}
+
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for HostPeerHandler {
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        match event.candidate.to_json() {
+            Ok(candidate_json) => {
+                println!(
+                    "HOST ICE CANDIDATE: {}",
+                    serde_json::to_string(&candidate_json).unwrap_or_default()
+                );
+
+                if let Err(e) = self
+                    .http
+                    .post(&self.signal_post_url)
+                    .bearer_auth(&self.auth_token)
+                    .header(CONTENT_TYPE_LABEL, CONTENT_TYPE_APPLICATION_JSON)
+                    .json(&candidate_json)
+                    .send()
+                    .await
+                {
+                    eprintln!("[ERR] failed to post host candidate: {:?}", e);
+                }
+            }
+            Err(e) => {
+                eprintln!("[ERR] failed to convert host candidate to json: {:?}", e);
+            }
+        }
+    }
+
+    async fn on_ice_connection_state_change(&self, state:  RTCIceConnectionState) {
+        println!("[HOST] ICE state changed: {:?}", state);
+        if let Ok(mut snapshot) = self.peer_state.lock() {
+            snapshot.ice_connection = format!("{:?}", state);
+        }
+
+        match state {
+            RTCIceConnectionState::Connected | RTCIceConnectionState::Completed => {
+                self.ice_connected.store(true, Ordering::Release);
+                println!("[STATE] ICE_CONNECTED");
+                eprintln!("[HOST] audio command input enabled");
+                eprintln!("{}", COMMAND_HELPER);
+            }
+            RTCIceConnectionState::Disconnected
+            | RTCIceConnectionState::Failed
+            | RTCIceConnectionState::Closed => {
+                println!("[STATE] ICE_DISCONNECTED");
+            }
+            _ => {}
+        }
+    }
+
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        println!("ICE gathering state: {:?}", state);
+        if let Ok(mut snapshot) = self.peer_state.lock() {
+            snapshot.ice_gathering = format!("{:?}", state);
+        }
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        if let Ok(mut snapshot) = self.peer_state.lock() {
+            snapshot.connection = format!("{:?}", state);
+        }
+        println!("[HOST] peer connection state changed: {:?}", state);
+    }
+
+    async fn on_signaling_state_change(&self, state: RTCSignalingState) {
+        if let Ok(mut snapshot) = self.peer_state.lock() {
+            snapshot.signaling = format!("{:?}", state);
+        }
+        println!("[HOST] signaling state changed: {:?}", state);
+    }
+
+    async fn on_data_channel(&self, data_channel: Arc<dyn DataChannel>) {
+        match data_channel.label().await {
+            Ok(label) => println!("[HOST] received DataChannel (label length={})", label.len()),
+            Err(e) => eprintln!("[HOST] received DataChannel but could not read label: {:?}", e)
+        }
+
+        if self.data_channel_tx.try_send(data_channel.clone()).is_err() {
+            eprintln!("[HOST] DataChannel dispatcher queue unavailable; closing new channel");
+            if let Err(e) = data_channel.close().await {
+                eprintln!("[HOST] failed to close rejected DataChannel: {:?}", e);
+            }
+        }
+    }
+}
+
+async fn resolve_payload_type(
+    sender: &Arc<dyn RtpSender>,
+    cache: &AtomicU8,
+    mime_type: &str
+) -> Result<u8> {
+    let cached = cache.load(Ordering::Acquire);
+    if cached != u8::MAX {
+        return Ok(cached);
+    }
+
+    // Resolve by media type from the negotiated sender parameters
+    // Do not assume a browser-specific dynamic payload type
+    let parameters = sender
+        .get_parameters()
+        .await
+        .map_err(|e| anyhow!("failed to get {} RTP parameters: {:?}", mime_type, e))?;
+
+    let payload_type = parameters
+        .rtp_parameters
+        .codecs
+        .iter()
+        .find(|codec| codec.rtp_codec.mime_type.eq_ignore_ascii_case(mime_type))
+        .map(|codec| codec.payload_type)
+        .ok_or_else(|| anyhow!("no negotiated payload type for {} track yet", mime_type))?;
+
+    cache.store(payload_type, Ordering::Release);
+    Ok(payload_type)
+}
+
 impl WebRtcSender {
-    pub async fn new(ice: IceConfig, session_id: &str) -> Result<Self> {
+    pub async fn new(
+        ice: IceConfig,
+        session_id: &str,
+        auth_token: &str,
+        data_channel_tx: mpsc::Sender<Arc<dyn DataChannel>>,
+        ice_connected: Arc<AtomicBool>,
+        peer_state: Arc<Mutex<WebRtcPeerState>>
+    ) -> Result<Self> {
         let mut m = MediaEngine::default();
         m.register_default_codecs()?;
 
-        let mut registry = Registry::new();
-        registry = register_default_interceptors(registry, &mut m)?;
+        let registry = register_default_interceptors(Registry::new(), &mut m)?;
 
-        let api = APIBuilder::new()
-            .with_media_engine(m)
-            .with_interceptor_registry(registry)
-            .build();
+        let turn_username = ice
+            .ice_servers
+            .get(1)
+            .and_then(|server| server.username.clone())
+            .ok_or_else(|| anyhow!("TURN username not found in IceConfig.ice_servers[1]"))?;
+        let turn_credential = ice
+            .ice_servers
+            .get(1)
+            .and_then(|server| server.credential.clone())
+            .ok_or_else(|| anyhow!("TURN credential not found in IceConfig.ice_servers[1]"))?;
 
-        let turn_username = ice.ice_servers[1].username.clone().expect("turn_username not found");
-        let turn_credential = ice.ice_servers[1].credential.clone().expect("turn_credential not found");
+        let stun_server = ice
+            .ice_servers
+            .first()
+            .ok_or_else(|| anyhow!("STUN server not found in IceConfig.ice_servers[0]"))?;
+        let turn_server = &ice.ice_servers[1];
 
-        let config = RTCConfiguration {
-            ice_servers: vec![
+        let configuration = RTCConfigurationBuilder::default()
+            .with_ice_servers(vec![
                 RTCIceServer {
-                    urls: ice.ice_servers[0].urls.clone(),
+                    urls: stun_server.urls.clone(),
                     ..Default::default()
                 },
                 RTCIceServer {
-                    urls: ice.ice_servers[1].urls.clone(),
+                    urls: turn_server.urls.clone(),
                     username: turn_username,
                     credential: turn_credential,
                     ..Default::default()
-                },
-            ],
-            ice_transport_policy: RTCIceTransportPolicy::All,
-            ..Default::default()
-        };
-
-        let peer = Arc::new(api.new_peer_connection(config).await?);
-
-        peer.on_ice_gathering_state_change(Box::new(move |s| {
-            println!("ICE gathering state: {:?}", s);
-            Box::pin(async {})
-        }));
-
-        peer.on_ice_connection_state_change(Box::new(move |s: RTCIceConnectionState| {
-            println!("[HOST] ICE state changed: {:?}", s);
-            Box::pin(async {})
-        }));
+                }
+            ])
+            .with_ice_transport_policy(RTCIceTransportPolicy::All)
+            .build();
 
         let http = Client::new();
-        let signal_base_url = env::var("SIGNAL_BASE_URL").map_err(|e| anyhow!("SIGNAL_BASE_URL is not set: {:?}", e))?;
+        let signal_base_url = env::var(SIGNAL_BASE_URL_STR).map_err(|e| anyhow!("{} is not set: {:?}", SIGNAL_BASE_URL_STR, e))?;
 
-        let post_url = with_session_id(&signal_base_url, "/host-candidate", session_id);
-        let http_for_candidate = http.clone();
+        let handler = Arc::new(HostPeerHandler {
+            signal_post_url: with_session_id(
+                &signal_base_url,
+                "/host-candidate",
+                session_id
+            ),
+            auth_token: auth_token.to_owned(),
+            http: http.clone(),
+            data_channel_tx,
+            ice_connected,
+            peer_state: peer_state.clone()
+        });
 
-        peer.on_ice_candidate(Box::new(move |c| {
-            let post_url = post_url.clone();
-            let http = http_for_candidate.clone();
+        let raw_peer = PeerConnectionBuilder::new()
+            .with_configuration(configuration)
+            .with_media_engine(m)
+            .with_interceptor_registry(registry)
+            .with_handler(handler)
+            .with_udp_addrs(vec!["0.0.0.0:0"])
+            .build()
+            .await?;
+        let peer: Arc<dyn PeerConnection> = Arc::new(raw_peer);
 
-            Box::pin(async move {
-                if let Some(c) = c {
-                    match c.to_json() {
-                        Ok(json) => {
-                            println!(
-                                "HOST ICE CANDIDATE: {}",
-                                serde_json::to_string(&json).unwrap_or_default()
-                            );
+        // H.264 track. This keeps the original format pearameters used by NvEnc.exe.
+        let video_codec = RTCRtpCodec {
+            mime_type: VIDEO_MIME_TYPE.to_owned(),
+            clock_rate: VIDEO_CLOCK_RATE,
+            channels: VIDEO_CHANNELS,
+            sdp_fmtp_line: VIDEO_SDP_FMTP_LINE.to_owned(),
+            rtcp_feedback: vec![]
+        };
 
-                            if let Err(e) = http
-                                .post(&post_url)
-                                .header("content-type", "application/json")
-                                .json(&json)
-                                .send()
-                                .await
-                            {
-                                eprintln!("failed to post host candidate: {:?}", e);
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("failed to convert host candidate to json: {:?}", e);
-                        }
-                    }
-                } else {
-                    println!("HOST ICE gathering finished");
-                }
-            })
-        }));
+        let video_media_track = MediaStreamTrack::new(
+            VIDEO_STREAM_ID.to_owned(),
+            VIDEO_TRACK_ID.to_owned(),
+            VIDEO_LABEL.to_owned(),
+            RtpCodecKind::Video,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(VIDEO_SSRC),
+                    ..Default::default()
+                },
+                codec: video_codec,
+                ..Default::default()
+            }]
+        );
 
         let video_track = Arc::new(TrackLocalStaticSample::new(
-            RTCRtpCodecCapability {
-                mime_type: "video/H264".to_string(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line:
-                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
-                        .to_string(),
-                rtcp_feedback: vec![],
-            },
-            "video".to_string(),
-            "nvenc".to_string(),
-        ));
-        let video_sender = peer.add_track(video_track.clone()).await?;
+            Instant::now(),
+            video_media_track
+        )?);
+        let video_track_for_peer: Arc<dyn TrackLocal> = video_track.clone();
+        let video_sender = peer.add_track(video_track_for_peer).await?;
 
-        tokio::spawn(async move {
-            let mut rtcp_buf = vec![0u8; 1500];
-            loop {
-                match video_sender.read(&mut rtcp_buf).await {
-                    Ok((_n, _)) => {}
-                    Err(e) => {
-                        eprintln!("video RTCP read failed: {:?}", e);
-                        break;
-                    }
-                }
-            }
-        });
+        // Opus audio track (48 kHz, stereo), matching AudioEncoder's output
+        let audio_codec = RTCRtpCodec {
+            mime_type: AUDIO_MIME_TYPE.to_owned(),
+            clock_rate: AUDIO_CLOCK_RATE,
+            channels: AUDIO_CHANNELS,
+            sdp_fmtp_line: AUDIO_SDP_FMTP_LINE.to_owned(),
+            rtcp_feedback: vec![]
+        };
+
+        let audio_media_track = MediaStreamTrack::new(
+            AUDIO_STREAM_ID.to_owned(),
+            AUDIO_TRACK_ID.to_owned(),
+            AUDIO_LABEL.to_owned(),
+            RtpCodecKind::Audio,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(AUDIO_SSRC),
+                    ..Default::default()
+                },
+                codec: audio_codec,
+                ..Default::default()
+            }]
+        );
 
         let audio_track = Arc::new(TrackLocalStaticSample::new(
-            RTCRtpCodecCapability {
-                mime_type: "audio/opus".to_string(),
-                clock_rate: 48000,
-                channels: 2,
-                sdp_fmtp_line: "minptime=10;useinbandfec=1".to_string(),
-                rtcp_feedback: vec![],
-            },
-            "audio".to_string(),
-            "webrtc-rs".to_string(),
-        ));
-        let audio_sender = peer.add_track(audio_track.clone()).await?;
-
-        tokio::spawn(async move {
-            let mut rtcp_buf = vec![0u8; 1500];
-            loop {
-                match audio_sender.read(&mut rtcp_buf).await {
-                    Ok((_n, _)) => {}
-                    Err(e) => {
-                        eprintln!("audio RTCP read failed: {:?}", e);
-                        break;
-                    }
-                }
-            }
-        });
+            Instant::now(),
+            audio_media_track
+        )?);
+        let audio_track_for_peer: Arc<dyn TrackLocal> = audio_track.clone();
+        let audio_sender = peer.add_track(audio_track_for_peer).await?;
 
         Ok(Self {
             video_track,
             audio_track,
             peer,
+            peer_state,
+            video_sender,
+            audio_sender,
+            video_payload_type: Arc::new(AtomicU8::new(u8::MAX)),
+            audio_payload_type: Arc::new(AtomicU8::new(u8::MAX)),
             signal_base_url,
-            session_id: session_id.to_string(),
+            session_id: session_id.to_owned(),
+            auth_token: auth_token.to_owned(),
             http,
         })
+    }
+
+    pub async fn join_session(session_id: &str, host_join_secret: &str) -> Result<String> {
+        if session_id.is_empty() || session_id.len() > SESSION_ID_LEN || session_id.trim() != session_id {
+            return Err(anyhow!("invalid session ID"));
+        }
+        if host_join_secret.len() != HOST_JOIN_SECRET_LEN || !host_join_secret.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(anyhow!("invalid host join secret format"));
+        }
+
+        let base_url = env::var(SIGNAL_BASE_URL_STR)
+            .map_err(|e| anyhow!("{} is not set: {:?}", SIGNAL_BASE_URL_STR, e))?;
+        validate_signal_base_url(&base_url)?;
+        let url = format!("{}/join-session", base_url.trim_end_matches('/'));
+        let http = Client::new();
+        let response = http
+            .post(&url)
+            .json(&JoinSessionRequest {
+                session_id,
+                host_join_secret
+            })
+            .send()
+            .await?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(anyhow!("join-session failed: status={} body={}", status, body));
+        }
+
+        let payload: JoinSessionResponse = response.json().await?;
+        if payload.host_token.len() < HOST_TOKEN_LEN_MIN || payload.host_token.len() > HOST_TOKEN_LEN_MAX {
+            return Err(anyhow!("join-session returned an invalid host token"));
+        }
+
+        Ok(payload.host_token)
+    }
+
+    pub async fn write_video_sample(&self, sample: &Sample) -> Result<()> {
+        let payload_type = resolve_payload_type(
+            &self.video_sender,
+            &self.video_payload_type,
+            VIDEO_MIME_TYPE
+        )
+        .await?;
+
+        self.video_track
+            .write_sample(VIDEO_SSRC, payload_type, sample, &[])
+            .await?;
+
+        Ok(())
+    }
+
+    pub async fn write_audio_sample(&self, sample: &Sample) -> Result<()> {
+        let payload_type = resolve_payload_type(
+            &self.audio_sender,
+            &self.audio_payload_type,
+            AUDIO_MIME_TYPE
+        )
+        .await?;
+
+        self.audio_track
+            .write_sample(AUDIO_SSRC, payload_type, sample, &[])
+            .await?;
+
+        Ok(())
     }
 
     pub async fn fetch_offer(&self) -> Result<Option<String>> {
@@ -285,45 +501,62 @@ impl WebRtcSender {
             "/offer",
             &self.session_id
         );
+        let response = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.auth_token)
+            .send()
+            .await?;
 
-        let resp = self.http.get(&url).send().await?;
-
-        if resp.status() == StatusCode::NO_CONTENT {
+        if response.status() == StatusCode::NO_CONTENT {
             return Ok(None);
         }
 
-        if !resp.status().is_success() {
-            return Err(anyhow::anyhow!("fetch_offer failed: {}", resp.status()));
+        if !response.status().is_success() {
+            return Err(anyhow!(
+                "fetch_offer failed: {}",
+                response.status()
+            ));
         }
 
-        let text = resp.text().await?;
-        Ok(Some(text))
+        Ok(Some(response.text().await?))
     }
 
-    pub async fn set_remote_offer(&self, json: &str) -> Result<()> {
-        let offer: RTCSessionDescription = serde_json::from_str(json)?;
+    pub async fn set_remote_offer(&self, offer_json: &str) -> Result<()> {
+        let offer: RTCSessionDescription = serde_json::from_str(offer_json)?;
         self.peer.set_remote_description(offer).await?;
         Ok(())
     }
 
     pub async fn create_and_set_local_answer(&self) -> Result<String> {
         let answer = self.peer.create_answer(None).await?;
-        self.peer.set_local_description(answer.clone()).await?;
+        self.peer.set_local_description(answer).await?;
 
-        let json = serde_json::to_string(&answer)?;
-        Ok(json)
+        // Local description is read back after applying it, rather than serializing
+        // the pre-apply answer object
+        let local_description = self
+            .peer
+            .local_description()
+            .await
+            .ok_or_else(|| anyhow!("local description was not set after creating answer"))?;
+
+        Ok(serde_json::to_string(&local_description)?)
     }
 
     pub async fn post_answer(&self, answer_json: &str) -> Result<()> {
-        let url = with_session_id(&self.signal_base_url, "/answer", &self.session_id);
-
-        let v: serde_json::Value = serde_json::from_str(answer_json)?;
+        let url = with_session_id(
+            &self.signal_base_url,
+            "/answer",
+            &self.session_id
+        );
+        let value: serde_json::Value = serde_json::from_str(answer_json)?;
 
         let resp = self
             .http
             .post(&url)
-            .header("content-type", "application/json")
-            .json(&v)
+            .bearer_auth(&self.auth_token)
+            .header(CONTENT_TYPE_LABEL, CONTENT_TYPE_APPLICATION_JSON)
+            .json(&value)
             .send()
             .await?;
 
@@ -340,60 +573,56 @@ impl WebRtcSender {
             "/client-candidate",
             &self.session_id,
         );
-
         let peer = self.peer.clone();
         let http = self.http.clone();
-
+        let auth_token = self.auth_token.clone();
         let seen = Arc::new(Mutex::new(HashSet::<String>::new()));
 
         tokio::spawn(async move {
             loop {
-                match http.get(&url).send().await {
-                    Ok(resp) => {
-                        if resp.status() == StatusCode::NO_CONTENT {
-                            sleep(Duration::from_millis(300)).await;
-                            continue;
-                        }
+                match http.get(&url).bearer_auth(&auth_token).send().await {
+                    Ok(response) if response.status() == StatusCode::NO_CONTENT => {
+                        sleep(Duration::from_millis(300)).await;
+                        continue;
+                    }
+                    Ok(response) if response.status().is_success() => {
+                        match response.json::<CandidatePollResponse>().await {
+                            Ok(payload) => {
+                                for candidate in payload.candidates {
+                                    if candidate.candidate.trim().is_empty() {
+                                        continue;
+                                    }
 
-                        if resp.status().is_success() {
-                            match resp.json::<CandidatePollResponse>().await {
-                                Ok(payload) => {
-                                    for candidate in payload.candidates {
-                                        if candidate.candidate.trim().is_empty() {
-                                            continue;
-                                        }
+                                    let key = candidate_dedup_key(&candidate);
+                                    let is_new = {
+                                        let mut seen_guard = match seen.lock() {
+                                            Ok(guard) => guard,
+                                            Err(poisoned) => poisoned.into_inner(),
+                                        };
+                                        seen_guard.insert(key)
+                                    };
+                                    if !is_new {
+                                        continue;
+                                    }
 
-                                        let key = candidate_dedup_key(&candidate);
-
-                                        {
-                                            let mut guard = seen.lock().await;
-                                            if guard.contains(&key) {
-                                                continue;
-                                            }
-                                            guard.insert(key);
-                                        }
-
-                                        match peer.add_ice_candidate(candidate.clone()).await {
-                                            Ok(_) => {
-                                                println!(
-                                                    "CLIENT ICE added: {}",
-                                                    serde_json::to_string(&candidate)
-                                                        .unwrap_or_default()
-                                                );
-                                            }
-                                            Err(e) => {
-                                                eprintln!("addIceCandidate error: {:?}", e);
-                                            }
+                                    match peer.add_ice_candidate(candidate.clone()).await {
+                                        Ok(()) => println!(
+                                            "CLIENT ICE added: {}",
+                                            serde_json::to_string(&candidate).unwrap_or_default()
+                                        ),
+                                        Err(e) => {
+                                            eprintln!("addIceCandidate error: {:?}", e)
                                         }
                                     }
                                 }
-                                Err(e) => {
-                                    eprintln!("failed to parse client candidates: {:?}", e);
-                                }
                             }
-                        } else {
-                            eprintln!("client candidate poll failed: {}", resp.status());
+                            Err(e) => {
+                                eprintln!("failed to parse client candidates: {:?}", e)
+                            }
                         }
+                    }
+                    Ok(response) => {
+                        eprintln!("client candidate poll failed: {}", response.status());
                     }
                     Err(e) => {
                         eprintln!("poll client candidates error: {:?}", e);
@@ -405,6 +634,32 @@ impl WebRtcSender {
         });
     }
 
+    pub async fn post_allowed_input(&self, allowed: &AllowedInput) -> Result<()> {
+        let url = with_session_id(
+            &self.signal_base_url,
+            "/allowed-input",
+            &self.session_id
+        );
+
+        // The URL contains the session identifier; never write it to logs
+        let response = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.auth_token)
+            .header(CONTENT_TYPE_LABEL, CONTENT_TYPE_APPLICATION_JSON)
+            .json(allowed)
+            .send()
+            .await?;
+
+        if !response.status().is_success() {
+            println!("[HOST] post_allowed_input failed: {}", response.status());
+            return Err(anyhow!("post_allowed_input failed: {}", response.status()));
+        }
+
+        println!("[HOST] post_allowed_input success: {}", response.status());
+        Ok(())
+    }
+
     pub async fn fetch_stream_policy(&self) -> Result<Option<StreamPolicy>> {
         let url = with_session_id(
             &self.signal_base_url,
@@ -412,20 +667,34 @@ impl WebRtcSender {
             &self.session_id
         );
 
-        let resp = self.http.get(&url).send().await?;
+        let response = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.auth_token)
+            .send()
+            .await?;
 
-        if resp.status() == StatusCode::NO_CONTENT {
+        if response.status() == StatusCode::NO_CONTENT {
             return Ok(None);
         }
 
-        if !resp.status().is_success() {
+        if !response.status().is_success() {
             return Err(anyhow!(
                 "[ERR] fetch_stream_policy failed: {}",
-                resp.status()
+                response.status()
             ));
         }
 
-        let policy = resp.json::<StreamPolicy>().await?;
+        let policy = response.json::<StreamPolicy>().await?;
+
         Ok(Some(policy))
+    }
+}
+
+impl AllowedInput {
+    pub fn new(input: &str) -> Self {
+        Self {
+            input: input.to_owned()
+        }
     }
 }

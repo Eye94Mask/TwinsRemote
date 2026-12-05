@@ -15,8 +15,6 @@ namespace TwinsRemoteHost
     {
         private readonly Locale locale;
         private readonly string controllerAllowed = "controller";
-        private readonly string microphoneAllowed = "microphone";
-        private readonly string keyboardMouseAllowed = "keyboard_mouse";
         private string allowed = "";
         private bool isReady = false;
         private string primaryScreenName = "";
@@ -85,12 +83,16 @@ namespace TwinsRemoteHost
             this.isViGEmInstalled = this.installedList.Contains(vigemName);
             MakeSelectionOfMonitors();
 
+            controllerAllowedCheckBox.Checked = true;
+
             this.allowed = "";
             this.isReady = false;
         }
 
         private void ApplyLanguage()
         {
+            allowedListLabel.Text = this.locale.AllowedListLabel;
+            controllerAllowedCheckBox.Text = this.locale.ControllerAllowed;
             selectScreenLabel.Text = this.locale.SelectScreen;
 
             if (!this.isViGEmInstalled)
@@ -292,6 +294,7 @@ namespace TwinsRemoteHost
 
         private void okButton_Click(object sender, EventArgs e)
         {
+            if (controllerAllowedCheckBox.Checked) { this.allowed += this.controllerAllowed; }
             isReady = true;
 
             this.Close();

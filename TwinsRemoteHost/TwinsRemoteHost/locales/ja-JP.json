@@ -114,8 +114,12 @@
   "newPatchUpdate": "不具合の修正がリリースされています",
   "saveLog": "ログ保存",
   "logHasBeenSaved": "ログを保存しました",
+  "allowedListLabel": "クライアントに許可する入力を選択",
+  "controllerAllowed": "コントローラー",
   "screen": "画面",
   "selectScreen": "共有する画面を選択",
   "changeStream": "配信変更",
-  "controllerCaution": "ViGEmをインストールする必要があります"
+  "controllerCaution": "ViGEmをインストールする必要があります",
+  "invalidSessionInfo": "セッション情報が無効です",
+  "invalidHostJoinSecret": "ホストトークンが無効です"
 }

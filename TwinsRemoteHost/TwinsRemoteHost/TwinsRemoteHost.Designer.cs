@@ -34,7 +34,7 @@
             statusTitleLabel = new Label();
             statusValueLabel = new Label();
             modeComboBox = new ComboBox();
-            sessionIdTextBox = new TextBox();
+            sessionInfoTextBox = new TextBox();
             connectButton = new Button();
             audioOnButton = new Button();
             audioOffButton = new Button();
@@ -108,13 +108,14 @@
             modeComboBox.TabIndex = 4;
             modeComboBox.SelectedIndexChanged += modeComboBox_SelectedIndexChanged;
             // 
-            // sessionIdTextBox
+            // sessionInfoTextBox
             // 
-            sessionIdTextBox.Font = new Font("メイリオ", 14F, FontStyle.Regular, GraphicsUnit.Point, 128);
-            sessionIdTextBox.Location = new Point(849, 41);
-            sessionIdTextBox.Name = "sessionIdTextBox";
-            sessionIdTextBox.Size = new Size(318, 49);
-            sessionIdTextBox.TabIndex = 5;
+            sessionInfoTextBox.Font = new Font("メイリオ", 14F, FontStyle.Regular, GraphicsUnit.Point, 128);
+            sessionInfoTextBox.Location = new Point(849, 41);
+            sessionInfoTextBox.Multiline = true;
+            sessionInfoTextBox.Name = "sessionInfoTextBox";
+            sessionInfoTextBox.Size = new Size(318, 50);
+            sessionInfoTextBox.TabIndex = 5;
             // 
             // connectButton
             // 
@@ -328,7 +329,7 @@
             Controls.Add(audioOffButton);
             Controls.Add(audioOnButton);
             Controls.Add(connectButton);
-            Controls.Add(sessionIdTextBox);
+            Controls.Add(sessionInfoTextBox);
             Controls.Add(modeComboBox);
             Controls.Add(statusValueLabel);
             Controls.Add(statusTitleLabel);
@@ -352,7 +353,7 @@
         private Label statusTitleLabel;
         private Label statusValueLabel;
         private ComboBox modeComboBox;
-        private TextBox sessionIdTextBox;
+        private TextBox sessionInfoTextBox;
         private Button connectButton;
         private Button audioOnButton;
         private Button audioOffButton;

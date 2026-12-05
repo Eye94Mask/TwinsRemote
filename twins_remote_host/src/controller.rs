@@ -3,9 +3,8 @@ use anyhow::{anyhow, Result};
 use vigem_rust::{
     target::{DualShock4, Xbox360},
     Client, TargetHandle,
-    X360Button, X360Notification, X360Report,
-    Ds4Button, Ds4Dpad, Ds4Notification, Ds4Report, Ds4LightbarColor,
-    controller::ds4::Ds4SpecialButton
+    controller::x360::{X360Button, X360Report},
+    controller::ds4::{Ds4Buttons, Ds4ButtonFlags, Ds4SpecialButton, Ds4Dpad, Ds4Report, Ds4LightbarColor}
 };
 
 use std::sync::mpsc;
@@ -13,7 +12,6 @@ use std::thread;
 use serde::{Serialize, Deserialize};
 
 use crate::consts::{
-    SONY_VENDOR_ID, DS4_PRODUCT_ID, DSENSE_PRODUCT_ID,
     BUTTON_A, BUTTON_B, BUTTON_X, BUTTON_Y,
     BUTTON_UP, BUTTON_DOWN, BUTTON_LEFT, BUTTON_RIGHT,
     BUTTON_START, BUTTON_BACK, BUTTON_LS, BUTTON_RS, BUTTON_LB, BUTTON_RB, BUTTON_GUIDE, BUTTON_TOUCHPAD
@@ -107,77 +105,61 @@ impl Controller {
             VirtualPadType::Xbox360 => {
                 let gamepad = client
                     .new_x360_target()
-                    .plugin()
-                    .map_err(|e| anyhow!("failed to plugin X360 target: {:?}", e))?;
-
-                gamepad
+                    .plug()
+                    .map_err(|e| anyhow!("failed to plugin X360 target: {:?}", e))?
                     .wait_for_ready()
                     .map_err(|e| anyhow!("X360 target not ready: {:?}", e))?;
 
-                let notification_rx = gamepad
-                    .register_notification()
-                    .map_err(|e| anyhow!("failed to register X360 notification: {:?}", e))?;
+                if let Some(tx) = xbox_rumble_tx {
+                    let notification_rx = gamepad
+                        .register_notification()
+                        .map_err(|e| anyhow!("failed to register X360 notification: {:?}", e))?;
 
-                println!("[HOST] X360 notification registered");
+                    let _ = thread::spawn(move || {
+                        while let Ok(n) = notification_rx.recv() {
+                            let _ = tx.send(XboxRumbleState {
+                                large: n.large_motor,
+                                small: n.small_motor,
+                                led: n.led_number
+                            });
+                        }
 
-                std::thread::spawn(move || {
-                    println!("[HOST] X360 rumble notification thread started");
-
-                    while let Ok(result) = notification_rx.recv() {
-                        let Ok(n) = result else {
-                            continue;
-                        };
-
-                        let _ = xbox_rumble_tx.clone().unwrap().send(XboxRumbleState {
-                            large: n.large_motor,
-                            small: n.small_motor,
-                            led: n.led_number,
-                        });
-                    }
-
-                    eprintln!("[HOST] X360 rumble notification thread ended");
-                });
+                        eprintln!("[HOST] X360 rumble notification thread ended");
+                    });
+                }
 
                 Ok(Self {
                     client: Some(client),
                     pad_type,
-                    kind: ControllerKind::Xbox(gamepad),
+                    kind: ControllerKind::Xbox(gamepad)
                 })
             }
 
             VirtualPadType::DualShock4 | VirtualPadType::DualSenseCompat => {
                 let gamepad = client
                     .new_ds4_target()
-                    .plugin()
-                    .map_err(|e| anyhow!("failed to plugin DualShock4/DualSense target: {:?}", e))?;
-
-                gamepad
+                    .plug()
+                    .map_err(|e| anyhow!("failed to plug X360 target: {:?}", e))?
                     .wait_for_ready()
-                    .map_err(|e| anyhow!("DualShock4/DualSense target not ready: {:?}", e))?;
+                    .map_err(|e| anyhow!("X360 target not ready: {:?}", e))?;
 
-                let notification_rx = gamepad
-                    .register_notification()
-                    .map_err(|e| anyhow!("failed to register DualShock4/DualSense notification: {:?}", e))?;
+                if let Some(tx) = ps_rumble_tx {
+                    let notification_rx = gamepad
+                        .register_notification()
+                        .map_err(|e| anyhow!("failed to register DualShock4 notification: {:?}", e))?;
 
-                println!("[HOST] DualShock4/DualSense notification registered");
+                    let _ = thread::spawn(move || {
+                        while let Ok(n) = notification_rx.recv() {
+                            let _ = tx.send(PsRumbleState {
+                                large: n.large_motor,
+                                small: n.small_motor,
+                                lightbar: n.lightbar,
+                            });
+                        }
 
-                std::thread::spawn(move || {
-                    println!("[HOST] DualShock4/DualSense rumble notification thread started");
-
-                    while let Ok(result) = notification_rx.recv() {
-                        let Ok(n) = result else {
-                            continue;
-                        };
-
-                        let _ = ps_rumble_tx.clone().unwrap().send(PsRumbleState {
-                            large: n.large_motor,
-                            small: n.small_motor,
-                            lightbar: n.lightbar,
-                        });
-                    }
-
-                    eprintln!("[HOST] DualShock4/DualSense rumble notification thread ended");
-                });
+                        eprintln!("[HOST] DualShock4 rumble notification thread ended");
+                    });
+                }
 
                 Ok(Self {
                     client: Some(client),
@@ -213,21 +195,16 @@ impl Controller {
                 let pad = sanitize_pad_state(state.into_pad_state(false));
 
                 let mut report = Ds4Report::default();
-                let lx = i16_to_u8(pad.lx);
-                let ly = i16_to_u8(pad.ly);
-                let rx = i16_to_u8(pad.rx);
-                let ry = i16_to_u8(pad.ry);
+                report.thumb_lx = i16_to_u8(pad.lx);
+                report.thumb_ly = i16_to_u8(pad.ly);
+                report.thumb_rx = i16_to_u8(pad.rx);
+                report.thumb_ry = i16_to_u8(pad.ry);
 
-                report = Ds4Report {
-                    thumb_lx: lx,
-                    thumb_ly: ly,
-                    thumb_rx: rx,
-                    thumb_ry: ry,
-                    buttons: ps_buttons_from_pad(&pad),
-                    special: ps_special_buttons_from_pad(&pad),
-                    trigger_l: pad.l2,
-                    trigger_r: pad.r2,
-                };
+                report.buttons = ps_buttons_from_pad(&pad);
+                report.special = ps_special_buttons_from_pad(&pad);
+
+                report.trigger_left = pad.l2;
+                report.trigger_right = pad.r2;
 
                 report.set_dpad(ps_dpad_from_pad(&pad));
 
@@ -337,36 +314,36 @@ fn xbox_buttons_from_pad(pad: &PadState) -> X360Button {
     buttons
 }
 
-fn ps_buttons_from_pad(pad: &PadState) -> u16 {
-    let mut buttons = Ds4Button::empty();
+fn ps_buttons_from_pad(pad: &PadState) -> Ds4Buttons {
+    let mut flags = Ds4ButtonFlags::empty();
 
-    buttons.set(Ds4Button::THUMB_RIGHT, pad.r3);
-    buttons.set(Ds4Button::THUMB_LEFT, pad.l3);
+    flags.set(Ds4ButtonFlags::THUMB_RIGHT, pad.r3);
+    flags.set(Ds4ButtonFlags::THUMB_LEFT, pad.l3);
 
-    buttons.set(Ds4Button::OPTIONS, pad.start);
-    buttons.set(Ds4Button::SHARE, pad.select);
+    flags.set(Ds4ButtonFlags::OPTIONS, pad.start);
+    flags.set(Ds4ButtonFlags::SHARE, pad.select);
 
-    buttons.set(Ds4Button::TRIGGER_RIGHT, pad.r2 > 0);
-    buttons.set(Ds4Button::TRIGGER_LEFT, pad.l2 > 0);
+    flags.set(Ds4ButtonFlags::TRIGGER_RIGHT, pad.r2 > 0);
+    flags.set(Ds4ButtonFlags::TRIGGER_LEFT, pad.l2 > 0);
 
-    buttons.set(Ds4Button::SHOULDER_RIGHT, pad.r1);
-    buttons.set(Ds4Button::SHOULDER_LEFT, pad.l1);
+    flags.set(Ds4ButtonFlags::SHOULDER_RIGHT, pad.r1);
+    flags.set(Ds4ButtonFlags::SHOULDER_LEFT, pad.l1);
 
-    buttons.set(Ds4Button::TRIANGLE, pad.north);
-    buttons.set(Ds4Button::CIRCLE, pad.east);
-    buttons.set(Ds4Button::CROSS, pad.south);
-    buttons.set(Ds4Button::SQUARE, pad.west);
+    flags.set(Ds4ButtonFlags::TRIANGLE, pad.north);
+    flags.set(Ds4ButtonFlags::CIRCLE, pad.east);
+    flags.set(Ds4ButtonFlags::CROSS, pad.south);
+    flags.set(Ds4ButtonFlags::SQUARE, pad.west);
 
-    buttons.bits()
+    Ds4Buttons::new().with(flags)
 }
 
-fn ps_special_buttons_from_pad(pad: &PadState) -> u8 {
+fn ps_special_buttons_from_pad(pad: &PadState) -> Ds4SpecialButton {
     let mut buttons = Ds4SpecialButton::empty();
 
     buttons.set(Ds4SpecialButton::PS, pad.guide);
     buttons.set(Ds4SpecialButton::TOUCHPAD, pad.touchpad);
 
-    buttons.bits()
+    buttons
 }
 
 fn ps_dpad_from_pad(pad: &PadState) -> Ds4Dpad {

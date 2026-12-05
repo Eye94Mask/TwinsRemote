@@ -114,8 +114,12 @@
   "newPatchUpdate": "",
   "saveLog": "",
   "logHasBeenSaved": "",
+  "allowedListLabel": "",
+  "controllerAllowed": "",
   "screen": "",
   "selectScreen": "",
   "changeStream": "",
-  "controllerCaution": ""
+  "controllerCaution": "",
+  "invalidSessionInfo": "",
+  "invalidHostJoinSecret": ""
 }
