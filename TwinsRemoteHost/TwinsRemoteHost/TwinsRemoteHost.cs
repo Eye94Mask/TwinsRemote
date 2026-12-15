@@ -20,7 +20,7 @@ namespace TwinsRemoteHost
 {
     public partial class Host : Form
     {
-        private readonly string version = "2.0.0";
+        private readonly string version = "2.0.1";
 
         private bool init = true;
         private List<string> notifications = [];
