@@ -2022,8 +2022,6 @@ async function fetchAllowedInput() {
         controllerAllowed = allowed.includes(CONTROLLER_ALLOWED);
         isAllowedChecked = true;
 
-        log("controllerAllowed = " + controllerAllowed);
-
         if (allowedInputIntervalId) {
             clearInterval(allowedInputIntervalId);
             allowedInputIntervalId = null;
