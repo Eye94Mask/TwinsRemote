@@ -44,7 +44,7 @@
             // 
             okButton.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
             okButton.Font = new Font("メイリオ", 14F, FontStyle.Regular, GraphicsUnit.Point, 128);
-            okButton.Location = new Point(772, 1334);
+            okButton.Location = new Point(773, 1334);
             okButton.Name = "okButton";
             okButton.Size = new Size(131, 52);
             okButton.TabIndex = 8;
@@ -57,7 +57,7 @@
             // 
             cancelButton1.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
             cancelButton1.Font = new Font("メイリオ", 14F, FontStyle.Regular, GraphicsUnit.Point, 128);
-            cancelButton1.Location = new Point(621, 1334);
+            cancelButton1.Location = new Point(622, 1334);
             cancelButton1.Name = "cancelButton1";
             cancelButton1.Size = new Size(131, 52);
             cancelButton1.TabIndex = 9;
@@ -153,7 +153,7 @@
             // 
             AutoScaleDimensions = new SizeF(10F, 25F);
             AutoScaleMode = AutoScaleMode.Font;
-            ClientSize = new Size(915, 1398);
+            ClientSize = new Size(916, 1398);
             Controls.Add(allowedListLabel);
             Controls.Add(controllerAllowedCheckBox);
             Controls.Add(viGEmLinkLabel);

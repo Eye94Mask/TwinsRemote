@@ -20,7 +20,7 @@ namespace TwinsRemoteHost
 {
     public partial class Host : Form
     {
-        private readonly string version = "2.0.0";
+        private readonly string version = "2.0.1";
 
         private bool init = true;
         private List<string> notifications = [];
@@ -40,8 +40,6 @@ namespace TwinsRemoteHost
         private string pId = string.Empty;
         private Status status = Status.Stop;
 
-        private readonly string installedList;
-
         private readonly UInt16 hostJoinSecretLen = 64;
         private record SessionInfo(string SessionId, string HostJoinSecret);
 
@@ -57,7 +55,6 @@ namespace TwinsRemoteHost
             _ = InitializeUi();
 
             FormClosing += Host_FormClosing;
-            this.installedList = GetInstalledList();
         }
 
         private void Host_Load(object sender, EventArgs e)
@@ -469,20 +466,6 @@ namespace TwinsRemoteHost
             }
         }
 
-        private string GetInstalledList()
-        {
-            var p = new Process();
-            p.StartInfo.FileName = string.Format("{0}\\cmd.exe", Environment.GetFolderPath(Environment.SpecialFolder.System));
-            p.StartInfo.UseShellExecute = false;
-            p.StartInfo.RedirectStandardOutput = true;
-            p.StartInfo.RedirectStandardInput = false;
-            p.StartInfo.CreateNoWindow = true;
-            p.StartInfo.Arguments = " /c reg query \"HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\" /s | findstr \"\\<DisplayName\"";
-            p.Start();
-
-            return p.StandardOutput.ReadToEnd();
-        }
-
         private async void languageComboBox_SelectedIndexChanged(object sender, EventArgs e)
         {
             string lang = languageComboBox.Text.ToString() ?? "Japanese";
@@ -651,7 +634,7 @@ namespace TwinsRemoteHost
             string allowed;
             if (this.mSettings == null || this.mSettings.IsDisposed)
             {
-                this.mSettings = new ConnectionSettings(this.locale, this.installedList);
+                this.mSettings = new ConnectionSettings(this.locale);
                 this.mSettings.Left = this.Left + 200;
                 this.mSettings.Top = this.Top + 200;
                 this.mSettings.StartPosition = FormStartPosition.Manual;

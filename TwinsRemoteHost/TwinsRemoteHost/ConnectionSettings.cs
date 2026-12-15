@@ -1,4 +1,5 @@
-﻿using System;
+﻿using Microsoft.Win32;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Data;
@@ -20,7 +21,6 @@ namespace TwinsRemoteHost
         private string primaryScreenName = "";
         private string screenName = "";
 
-        private string installedList;
         private readonly string vigemLink = "https://vigembusdriver.com/download/#:~:text=11%20November%202023-,Download,-Changelog";
         private bool isViGEmInstalled = false;
         private string vigemName = "ViGEm Bus Driver";
@@ -69,10 +69,9 @@ namespace TwinsRemoteHost
             public int dmPanningHeight;
         }
 
-        public ConnectionSettings(Locale locale, string installedList)
+        public ConnectionSettings(Locale locale)
         {
             this.locale = locale;
-            this.installedList = installedList;
             InitializeComponent();
             InitializeUi();
             ApplyLanguage();
@@ -80,7 +79,7 @@ namespace TwinsRemoteHost
 
         private void InitializeUi()
         {
-            this.isViGEmInstalled = this.installedList.Contains(vigemName);
+            this.isViGEmInstalled = IsViGEmInstalled();
             MakeSelectionOfMonitors();
 
             controllerAllowedCheckBox.Checked = true;
@@ -103,6 +102,48 @@ namespace TwinsRemoteHost
                 viGEmLinkLabel.Enabled = true;
                 viGEmLinkLabel.Visible = true;
             }
+        }
+
+        private static bool IsViGEmInstalled()
+        {
+            const string uninstallPath =
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+
+            RegistryView[] registryViews =
+            {
+                RegistryView.Registry32,
+                RegistryView.Registry64
+            };
+
+            foreach (RegistryView view in registryViews)
+            {
+                using RegistryKey baseKey =
+                    RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+                using RegistryKey uninstallKey =
+                    baseKey.OpenSubKey(uninstallPath);
+                if (uninstallKey == null)
+                    continue;
+
+                foreach (string subKeyName in uninstallKey.GetSubKeyNames())
+                {
+                    using RegistryKey appKey = uninstallKey.OpenSubKey(subKeyName);
+                    if (appKey == null) continue;
+
+                    string displayName = appKey.GetValue("DisplayName") as string;
+
+                    if (string.IsNullOrEmpty(displayName)) continue;
+
+                    if (displayName.IndexOf(
+                            "Virtual Gamepad Emulation Bus Driver", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        displayName.IndexOf(
+                            "ViGEm Bus Driver", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
         }
 
         private Bitmap CaptureScreen(Rectangle screenBounds, DEVMODE dm, int scale)
